@@ -638,6 +638,18 @@ ifneq ($(OPENMP),)
   PKG_LIBS += $(OMP_FLAG)
 endif
 
+# Metal Backend (Apple GPUs): operator apply on the GPU in fp32, everything else on /cpu/self/opt/blocked
+metal.cpp      := $(sort $(wildcard backends/metal/*.cpp))
+metal.h        := $(sort $(wildcard backends/metal/*.h))
+METAL_BACKENDS = /gpu/metal
+METAL ?= $(if $(DARWIN),1,)
+ifeq ($(METAL),1)
+  libceed.cpp   += $(metal.cpp)
+  $(metal.cpp:%.cpp=$(OBJDIR)/%.o): CPPFLAGS += -x objective-c++ -fobjc-arc
+  METAL_LDLIBS   = -framework Metal -framework Foundation -lobjc
+  BACKENDS_MAKE += $(METAL_BACKENDS)
+endif
+
 # libXSMM Backends
 XSMM_BACKENDS = /cpu/self/xsmm/serial /cpu/self/xsmm/blocked
 ifneq ($(wildcard $(XSMM_DIR)/lib/libxsmm.*),)
@@ -801,7 +813,7 @@ _pkg_ldlibs = $(sort $(filter-out -Wl%,$(filter-out -L%,$(PKG_LIBS))))
 pkgconfig-libs-private = $(_pkg_ldflags) $(sort $(CEED_LDFLAGS) $(_pkg_ldlibs) $(CEED_LDLIBS))
 
 $(libceed) : CEED_LDFLAGS += $(_pkg_ldflags) $(_pkg_ldflags:-L%=-Wl,-rpath,%) $(PKG_STUBS_LIBS)
-$(libceed) : CEED_LDLIBS += $(_pkg_ldlibs)
+$(libceed) : CEED_LDLIBS += $(_pkg_ldlibs) $(METAL_LDLIBS)
 ifeq ($(STATIC),1)
   $(examples) $(tests) : CEED_LDFLAGS += $(EM_LDFLAGS) $(_pkg_ldflags) $(_pkg_ldflags:-L%=-Wl,-rpath,%) $(PKG_STUBS_LIBS)
   $(examples) $(tests) : CEED_LDLIBS += $(_pkg_ldlibs)

@@ -33,3 +33,4 @@
 #include "ceed-backend-list-sycl.h"
 // Requires MAGMA + (CUDA or ROCm)
 #include "ceed-backend-list-magma.h"
+#include "ceed-backend-list-metal.h"
