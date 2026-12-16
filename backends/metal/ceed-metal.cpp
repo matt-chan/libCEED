@@ -7,7 +7,7 @@
 
 // Metal backend (Apple GPUs).
 //
-// Every object except CeedOperator is delegated to /cpu/self/opt/blocked, so vectors, restrictions, bases and QFunctions live on the host
+// Every object except CeedOperator is delegated to /cpu/self/xsmm/blocked (or /cpu/self/opt/blocked without LIBXSMM; CEED_METAL_CPU overrides), so vectors, restrictions, bases and QFunctions live on the host
 // exactly as they do on the CPU backend. CeedOperatorApplyAdd is replaced by a generated Metal kernel: one thread per element gathers the
 // element's active input (with orientations), applies the basis, calls the user QFunction (compiled from its source as Metal Shading
 // Language), applies the transpose basis and writes the element's contribution; a second kernel sums element contributions into the output
@@ -953,7 +953,13 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
   if (const char *s = getenv("CEED_METAL_SETUP_ON_GPU")) m->setup_on_gpu = atoi(s);
   if (const char *s = getenv("CEED_METAL_TIMING")) m->timing = atoi(s);
 
-  CeedCallBackend(CeedInit("/cpu/self/opt/blocked", &ceed_cpu));
+  {
+    // CPU side (everything but the operator apply): LIBXSMM when compiled in, else the plain blocked backend
+    const char *cpu = getenv("CEED_METAL_CPU");
+    if (!cpu || CeedInit(cpu, &ceed_cpu)) {
+      if (CeedInit("/cpu/self/xsmm/blocked", &ceed_cpu)) CeedCallBackend(CeedInit("/cpu/self/opt/blocked", &ceed_cpu));
+    }
+  }
   CeedCallBackend(CeedSetDelegate(ceed, ceed_cpu));
   CeedCallBackend(CeedSetOperatorFallbackCeed(ceed, ceed_cpu));
   CeedCallBackend(CeedDestroy(&ceed_cpu));
