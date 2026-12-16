@@ -187,6 +187,8 @@ There are multiple supported backends, which can be selected at runtime in the e
 | **SYCL Native**            |                                                        |                       |
 | `/gpu/sycl/ref`            | Reference pure SYCL kernels                            | Yes                   |
 | `/gpu/sycl/shared`         | Optimized pure SYCL kernels using shared memory        | Yes                   |
+| **Metal Native**           |                                                        |                       |
+| `/gpu/metal`               | Generated fp32 operator apply on Apple GPUs            | No                    |
 | **MAGMA**                  |                                                        |                       |
 | `/gpu/cuda/magma`          | CUDA MAGMA kernels                                     | No                    |
 | `/gpu/cuda/magma/det`      | CUDA MAGMA kernels                                     | Yes                   |
@@ -197,6 +199,14 @@ The `/cpu/self/*/serial` backends process one element at a time and are intended
 The `/cpu/self/*/blocked` backends process blocked batches of eight interlaced elements and are intended for meshes with higher numbers of elements.
 
 The `/cpu/self/ref/*` backends are written in pure C and provide basic functionality.
+
+The `/gpu/metal` backend runs operator applies on Apple GPUs through Metal, which has no double precision: each operator is compiled at
+first use into one kernel (restriction, basis action, QFunction and transpose) in single precision, with element contributions summed
+in a fixed order. Everything else is delegated to `/cpu/self/xsmm/blocked` (or `/cpu/self/opt/blocked` without LIBXSMM). Operators that
+compute setup data (no active input), operators at points, operators with passive outputs and QFunction contexts whose layout would differ
+in single precision run on the CPU. In a double precision build, it is intended for operators applied inside a preconditioner or a
+Krylov solver that tolerates single precision operator applies; `CEED_METAL_CHECK=n` compares the first `n` applies of each operator with
+the CPU. It passes the test suite in a single precision build.
 
 The `/cpu/self/opt/*` backends are written in pure C and use partial e-vectors to improve performance.
 
