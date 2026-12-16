@@ -56,7 +56,7 @@ struct CeedMetal {
   int                         setup_on_gpu = 0;
   int                         timing = 0;
   long                        cpu_first = 1;
-  int                         tg = 64, unroll_q = 1;
+  int                         tg = 64, unroll_q = 1, coop = 2;
   std::string                 dump;
 };
 
@@ -103,6 +103,10 @@ struct MetalOp {
   size_t                      ctx_entries = 0;
   CeedSize                    l_in_len = 0, l_out_len = 0;
   id<MTLComputePipelineState> pso = nil;
+  int                         coop_E = 0, coop_S = 0;
+  id<MTLComputePipelineState> v_pso[2] = {nil, nil};
+  int                         v_E[2] = {0, 0}, v_tries[2] = {0, 0}, chosen = -1;
+  double                      v_time[2] = {0, 0};  // cooperative kernel: elements and slots (threads per element) per threadgroup
   long                        applies = 0, cpu_applies = 0;
   double                      t_gpu = 0, t_host = 0, t_gpu_elem = 0;
   std::string                 name;
@@ -557,6 +561,34 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     return fallback("too many buffers");
   }
 
+  // Cooperative kernel: a threadgroup holds coop_E elements and coop_S threads per element (one per node or quadrature point);
+  // element-local data lives in threadgroup memory, so each thread keeps only one point's values in registers.
+  int  E_coop = 0, S = Q;
+  long tg_floats_per_elem = 0;
+  for (auto &f : impl->in) {
+    if (f.eval_mode == CEED_EVAL_WEIGHT || f.eval_mode == CEED_EVAL_NONE) {
+      if (f.eval_mode == CEED_EVAL_NONE && f.P != Q &&
+          (impl->rstrs[f.rstr].type == CEED_RESTRICTION_ORIENTED || impl->rstrs[f.rstr].type == CEED_RESTRICTION_CURL_ORIENTED))
+        S = -1;
+    }
+    if (f.eval_mode != CEED_EVAL_WEIGHT && S > 0) S = std::max<int>(S, f.P);
+    if (f.eval_mode != CEED_EVAL_WEIGHT) tg_floats_per_elem += (long)f.num_comp * f.P;  // upper bound (shared gathers counted once later)
+  }
+  for (auto &f : impl->out) {
+    if (S > 0) S = std::max<int>(S, f.P);
+    if (f.eval_mode == CEED_EVAL_NONE && f.P != Q) S = -1;
+    tg_floats_per_elem += (long)f.size * Q + (long)f.num_comp * f.P;
+  }
+  if (m->coop && S > 0) {
+    E_coop = 32;
+    while (E_coop > 1 && (E_coop * S > 1024 || E_coop * tg_floats_per_elem * 4 > 28 * 1024)) E_coop /= 2;
+    if (E_coop * tg_floats_per_elem * 4 > 28 * 1024) E_coop = 0;
+  }
+  // Variant 0: one thread per element; variant 1: cooperative. With CEED_METAL_COOP=2 (default) both are built and the faster one
+  // is picked from the GPU times of the first applies; 1 or 0 forces one.
+  for (int variant = (m->coop == 1 && E_coop) ? 1 : 0; variant < ((m->coop && E_coop) ? 2 : 1); variant++)
+  for (int E = variant ? E_coop : 0;; E = E / 2) {
+    const bool coop = E > 0;
   // Generate kernel source
   std::ostringstream code;
   std::set<std::string> seen;
@@ -585,9 +617,157 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     if (impl->ctx_slot >= 0) args.push_back("constant CeedMetalCtxEntry *ctx_g [[buffer(" + std::to_string(impl->ctx_slot) + ")]]");
     for (size_t i = 0; i < impl->out.size(); i++)
       args.push_back("device float *e_out" + std::to_string(i) + " [[buffer(" + std::to_string(impl->out[i].e_slot) + ")]]");
-    args.push_back("uint e [[thread_position_in_grid]]");
+    if (coop) {
+      args.push_back("uint tg_id [[threadgroup_position_in_grid]]");
+      args.push_back("uint lid [[thread_index_in_threadgroup]]");
+    } else {
+      args.push_back("uint e [[thread_position_in_grid]]");
+    }
     for (size_t i = 0; i < args.size(); i++) code << "    " << args[i] << (i + 1 < args.size() ? ",\n" : ") {\n");
   }
+  if (coop) {
+    const CeedInt NE = impl->num_elem;
+    auto          lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
+    code << "  const uint el = lid % " << E << ", slot = lid / " << E << ";\n";
+    code << "  const uint e = tg_id * " << E << " + el;\n";
+    code << "  const bool valid = e < " << NE << ";\n";
+    if (impl->ctx_slot >= 0) {
+      code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
+      code << "  for (int k = 0; k < " << impl->ctx_entries << "; k++) ctx[k] = ctx_g[k];\n";
+    }
+    // Phase 1: gather (one thread per node)
+    std::vector<std::string>                   u_name(impl->in.size());
+    std::map<std::pair<int, std::string>, int> gathered_by;
+    std::ostringstream                         ph1;
+    for (size_t i = 0; i < impl->in.size(); i++) {
+      const Field &f = impl->in[i];
+
+      if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
+      const RstrData &r = impl->rstrs[f.rstr];
+      if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
+      const int  P   = f.P;
+      const auto key = std::make_pair(f.rstr, lvec_name(f));
+
+      if (gathered_by.count(key)) {
+        u_name[i] = "u_s" + std::to_string(gathered_by[key]);
+        continue;
+      }
+      gathered_by[key] = (int)i;
+      u_name[i]        = "u_s" + std::to_string(i);
+      code << "  threadgroup float u_s" << i << "[" << f.num_comp * P * E << "];\n";
+      ph1 << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
+      for (int c = 0; c < f.num_comp; c++) {
+        std::string dst = "u_s" + std::to_string(i) + "[(" + std::to_string(c * P) + " + n) * " + std::to_string(E) + " + el]";
+        if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+          ph1 << "    {\n";
+          ph1 << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
+              << " + e];\n";
+          ph1 << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr
+              << "_or[(3 * n + 0) * " << NE << " + e];\n";
+          ph1 << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
+              << "_or[(3 * n + 2) * " << NE << " + e];\n";
+          ph1 << "      " << dst << " = v;\n    }\n";
+        } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+          ph1 << "    " << dst << " = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
+              << LIndex(r, f.rstr, "n", c) << "];\n";
+        } else {
+          ph1 << "    " << dst << " = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, transposed(f)) << "];\n";
+        }
+      }
+      ph1 << "  }\n";
+    }
+    for (size_t i = 0; i < impl->out.size(); i++) {
+      const Field &f = impl->out[i];
+      code << "  threadgroup float o_s" << i << "[" << f.size * Q * E << "];\n";
+      code << "  threadgroup float v_s" << i << "[" << f.num_comp * f.P * E << "];\n";
+    }
+    code << ph1.str();
+    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    // Phase 2: one thread per quadrature point
+    code << "  if (valid && slot < " << Q << ") {\n    const int q = slot;\n";
+    for (size_t i = 0; i < impl->in.size(); i++) {
+      const Field &f = impl->in[i];
+
+      code << "    float in" << i << "[" << f.size << "];\n";
+      switch (f.eval_mode) {
+        case CEED_EVAL_WEIGHT:
+          code << "    in" << i << "[0] = B[" << f.B_offset << " + q];\n";
+          break;
+        case CEED_EVAL_NONE: {
+          const RstrData &r        = impl->rstrs[f.rstr];
+          const bool      gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
+          for (int c = 0; c < f.num_comp; c++) {
+            if (gathered) code << "    in" << i << "[" << c << "] = " << u_name[i] << "[(" << c * f.P << " + q) * " << E << " + el];\n";
+            else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
+          }
+        } break;
+        default: {
+          const int P = f.P;
+          code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
+          code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
+          for (int c = 0; c < f.num_comp; c++) {
+            code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[(" << c * P << " + p) * " << E
+                 << " + el]; in" << i << "[d * " << f.num_comp << " + " << c << "] = s; }\n";
+          }
+          code << "    }\n";
+        }
+      }
+    }
+    for (size_t i = 0; i < impl->out.size(); i++) code << "    float out" << i << "[" << impl->out[i].size << "];\n";
+    code << "    const CeedScalar *ins[" << std::max<size_t>(impl->in.size(), 1) << "] = {";
+    for (size_t i = 0; i < impl->in.size(); i++) code << (i ? ", " : "") << "in" << i;
+    code << "};\n";
+    code << "    CeedScalar *outs[" << std::max<size_t>(impl->out.size(), 1) << "] = {";
+    for (size_t i = 0; i < impl->out.size(); i++) code << (i ? ", " : "") << "out" << i;
+    code << "};\n";
+    code << "    " << kernel_name << "(" << (impl->ctx_slot >= 0 ? "(void *)ctx" : "(void *)0") << ", 1, ins, outs);\n";
+    for (size_t i = 0; i < impl->out.size(); i++)
+      code << "    for (int k = 0; k < " << impl->out[i].size << "; k++) o_s" << i << "[(k * " << Q << " + q) * " << E << " + el] = out" << i
+           << "[k];\n";
+    code << "  }\n";
+    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    // Phase 3: transpose basis, one thread per node
+    for (size_t i = 0; i < impl->out.size(); i++) {
+      const Field &f = impl->out[i];
+      const int    P = f.P;
+
+      code << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
+      for (int c = 0; c < f.num_comp; c++) {
+        if (f.eval_mode == CEED_EVAL_NONE) {
+          code << "    v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = o_s" << i << "[(" << c << " * " << Q << " + n) * " << E << " + el];\n";
+        } else {
+          code << "    {\n      float s = 0.0f;\n";
+          code << "      for (int d = 0; d < " << f.q_comp << "; d++) for (int q = 0; q < " << Q << "; q++)\n";
+          code << "        s += B[" << f.B_offset << " + q * " << P << " + d * " << P * Q << " + n] * o_s" << i << "[((d * " << f.num_comp << " + " << c
+               << ") * " << Q << " + q) * " << E << " + el];\n";
+          code << "      v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = s;\n    }\n";
+        }
+      }
+      code << "  }\n";
+    }
+    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    // Phase 4: transpose orientation and write element contributions (element-fastest)
+    for (size_t i = 0; i < impl->out.size(); i++) {
+      const Field    &f = impl->out[i];
+      const RstrData &r = impl->rstrs[f.rstr];
+      const int       P = f.P;
+      auto            V = [&](const std::string &idx) { return "v_s" + std::to_string(i) + "[(c * " + std::to_string(P) + " + " + idx + ") * " + std::to_string(E) + " + el]"; };
+
+      code << "  if (valid && slot < " << P << ") for (int c = 0; c < " << f.num_comp << "; c++) {\n    const int n = slot;\n";
+      if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+        code << "    float s = " << V("n") << " * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
+        code << "    if (n > 0) s += " << V("n - 1") << " * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE << " + e];\n";
+        code << "    if (n < " << P - 1 << ") s += " << V("n + 1") << " * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE << " + e];\n";
+      } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+        code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << V("n") << ";\n";
+      } else {
+        code << "    float s = " << V("n") << ";\n";
+      }
+      code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
+      code << "  }\n";
+    }
+    code << "}\n";
+  } else {
   code << "  if (e >= " << impl->num_elem << ") return;\n";
   if (impl->ctx_slot >= 0) {
     code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
@@ -723,6 +903,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   }
   code << "}\n";
 
+  }
   if (!m->dump.empty()) {
     std::ofstream(m->dump + "/ceed_metal_" + impl->name + "_" + std::to_string((uintptr_t)op) + ".metal") << code.str();
   }
@@ -744,6 +925,17 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
       CeedCallBackend(CeedQFunctionDestroy(&qf));
       return fallback("pipeline creation failed");
     }
+  }
+  if (coop && impl->pso.maxTotalThreadsPerThreadgroup < (NSUInteger)(E * S)) {
+    if (E > 1) continue;
+    break;  // no cooperative variant
+  }
+  impl->v_pso[coop] = impl->pso;
+  impl->v_E[coop]   = E;
+  impl->coop_E      = E;
+  impl->coop_S      = S;
+  if (m->verbose) fprintf(stderr, "[ceed-metal] %s: %s kernel (E %d, S %d)\n", impl->name.c_str(), coop ? "cooperative" : "per-element", E, S);
+  break;
   }
 
   // Element contribution buffers and transpose maps for the outputs
@@ -846,6 +1038,21 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     id<MTLCommandBuffer>         cb  = [m->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
+    // Pick the kernel variant: try each a few times, then keep the faster
+    int variant = impl->chosen;
+    if (variant < 0) {
+      if (!impl->v_pso[1]) variant = impl->chosen = 0;
+      else if (!impl->v_pso[0]) variant = impl->chosen = 1;
+      else if (impl->v_tries[0] < 3 || impl->v_tries[1] < 3) variant = impl->v_tries[0] <= impl->v_tries[1] ? 0 : 1;
+      else {
+        variant = impl->chosen = impl->v_time[1] < impl->v_time[0] ? 1 : 0;
+        if (m->verbose)
+          fprintf(stderr, "[ceed-metal] %s: picked %s kernel (%.3f vs %.3f ms)\n", impl->name.c_str(), variant ? "cooperative" : "per-element",
+                  1e3 * impl->v_time[1] / 3, 1e3 * impl->v_time[0] / 3);
+      }
+    }
+    impl->pso    = impl->v_pso[variant];
+    impl->coop_E = impl->v_E[variant];
     [enc setComputePipelineState:impl->pso];
     if (impl->l_in_slot >= 0) [enc setBuffer:impl->l_in offset:0 atIndex:impl->l_in_slot];
     for (auto &p : impl->passive) [enc setBuffer:p.buf offset:0 atIndex:p.slot];
@@ -857,15 +1064,24 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     if (impl->ctx_slot >= 0) [enc setBuffer:impl->ctx offset:0 atIndex:impl->ctx_slot];
     for (auto &f : impl->out) [enc setBuffer:f.e_buf offset:0 atIndex:f.e_slot];
     {
-      NSUInteger w = std::min<NSUInteger>(m->tg, impl->pso.maxTotalThreadsPerThreadgroup);
-      [enc dispatchThreads:MTLSizeMake(impl->num_elem, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      if (impl->coop_E) {
+        NSUInteger n_tg = (impl->num_elem + impl->coop_E - 1) / impl->coop_E;
+        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(impl->coop_E * impl->coop_S, 1, 1)];
+      } else {
+        NSUInteger w = std::min<NSUInteger>(m->tg, impl->pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(impl->num_elem, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      }
     }
-    if (m->timing > 1) {
+    if (m->timing > 1 || impl->chosen < 0) {
       // Separate command buffers so element kernel and sum are timed apart
       [enc endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
       impl->t_gpu_elem += cb.GPUEndTime - cb.GPUStartTime;
+      if (impl->chosen < 0) {
+        impl->v_time[variant] += cb.GPUEndTime - cb.GPUStartTime;
+        impl->v_tries[variant]++;
+      }
       impl->t_gpu += cb.GPUEndTime - cb.GPUStartTime;
       cb  = [m->queue commandBuffer];
       enc = [cb computeCommandEncoder];
@@ -1029,6 +1245,7 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
   if (const char *s = getenv("CEED_METAL_TIMING")) m->timing = atoi(s);
   if (const char *s = getenv("CEED_METAL_CPU_FIRST")) m->cpu_first = atol(s);
   if (const char *s = getenv("CEED_METAL_TG")) m->tg = atoi(s);
+  if (const char *s = getenv("CEED_METAL_COOP")) m->coop = atoi(s);
   if (const char *s = getenv("CEED_METAL_UNROLL_Q")) m->unroll_q = atoi(s);
 
   {
