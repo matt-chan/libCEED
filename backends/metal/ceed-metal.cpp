@@ -101,6 +101,7 @@ struct MetalOp {
   int                         B_slot = -1, ctx_slot = -1, l_in_slot = -1;
   uint64_t                    ctx_state = ~0ull;
   size_t                      ctx_entries = 0;
+  bool                        ctx_raw = false;  // context copied byte for byte as 4-byte words (no CeedScalar fields)
   CeedSize                    l_in_len = 0, l_out_len = 0;
   id<MTLComputePipelineState> pso = nil;
   int                         coop_E = 0, coop_S = 0;
@@ -144,7 +145,6 @@ typedef long  CeedSize;
 #define CEED_ERROR_SUCCESS 0
 #define CeedIntMin(a, b) ((a) < (b) ? (a) : (b))
 #define CeedIntMax(a, b) ((a) > (b) ? (a) : (b))
-struct CeedMetalCtxEntry { int first; float second; };
 )";
 
 int CeedMetalError(Ceed ceed, const std::string &msg) { return CeedError(ceed, CEED_ERROR_BACKEND, "%s", msg.c_str()); }
@@ -199,7 +199,14 @@ void ToFloat(const CeedScalar *src, float *dst, CeedSize n) {
   for (CeedSize i = 0; i < n; i++) dst[i] = (float)src[i];
 }
 
-// QFunction context as {int32 low word, float(double)} per 8-byte entry
+#ifdef CEED_SCALAR_IS_FP32
+// Single precision build: CeedScalar is float on both sides, so the context is uploaded byte for byte as 4-byte words.
+constexpr size_t kCtxEntryBytes = 4;
+#else
+// Double precision build: QFunction context as {int32 low word, float(double)} per 8-byte entry
+constexpr size_t kCtxEntryBytes = 8;
+#endif
+
 int UploadContext(Ceed ceed, CeedMetal *m, CeedQFunction qf, MetalOp *impl, bool *ok) {
   CeedQFunctionContext ctx = NULL;
 
@@ -214,7 +221,9 @@ int UploadContext(Ceed ceed, CeedMetal *m, CeedQFunction qf, MetalOp *impl, bool
 
   CeedCallBackend(CeedQFunctionContextGetState(ctx, &state));
   CeedCallBackend(CeedQFunctionContextGetContextSize(ctx, &size));
-  if (size % 8 || size / 8 > 2048) {
+  const size_t entry_bytes = impl->ctx_raw ? 4 : kCtxEntryBytes;
+
+  if (size % entry_bytes || size / entry_bytes > 2048) {
     *ok = false;
     return CEED_ERROR_SUCCESS;
   }
@@ -222,8 +231,17 @@ int UploadContext(Ceed ceed, CeedMetal *m, CeedQFunction qf, MetalOp *impl, bool
   const char *data;
 
   CeedCallBackend(CeedQFunctionContextGetDataRead(ctx, CEED_MEM_HOST, &data));
-  impl->ctx_entries = size / 8;
+  impl->ctx_entries = size / entry_bytes;
   if (!impl->ctx) impl->ctx = NewBuffer(m, size);
+#ifdef CEED_SCALAR_IS_FP32
+  memcpy(impl->ctx.contents, data, size);
+#else
+  if (impl->ctx_raw) {
+    memcpy(impl->ctx.contents, data, size);
+    CeedCallBackend(CeedQFunctionContextRestoreDataRead(ctx, &data));
+    impl->ctx_state = state;
+    return CEED_ERROR_SUCCESS;
+  }
   struct Entry {
     int32_t first;
     float   second;
@@ -237,6 +255,7 @@ int UploadContext(Ceed ceed, CeedMetal *m, CeedQFunction qf, MetalOp *impl, bool
     e[i].first  = lo;
     e[i].second = (float)d;
   }
+#endif
   CeedCallBackend(CeedQFunctionContextRestoreDataRead(ctx, &data));
   impl->ctx_state = state;
   return CEED_ERROR_SUCCESS;
@@ -508,11 +527,59 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     for (auto &f : impl->in) has_active_in |= f.active;
     if (!has_active_in) why = "setup operator (no active input), kept in fp64";
   }
+#ifndef CEED_SCALAR_IS_FP32
+  if (why.empty()) {
+    // In a double precision build the GPU sees CeedScalar as float, so a context struct only keeps its layout if every 8-byte entry is
+    // a CeedIntScalar-style union of an int32 and a double (Palace's convention); any other context goes to the CPU.
+    CeedQFunctionContext ctx = NULL;
+
+    CeedCallBackend(CeedQFunctionGetInnerContext(qf, &ctx));
+    if (ctx) {
+      std::ostringstream    src;
+      std::set<std::string> seen_pre;
+      std::string           err_pre;
+
+      if (!LoadSource(source_path, seen_pre, src, err_pre) || src.str().find("union") == std::string::npos) {
+        // Otherwise the context keeps its layout if its registered fields cover it and none of them is floating point in double
+        const CeedContextFieldLabel *labels;
+        CeedInt                      num_labels;
+        size_t                       size, covered = 0;
+        bool                         all_fixed = true;
+
+        CeedCallBackend(CeedQFunctionContextGetContextSize(ctx, &size));
+        CeedCallBackend(CeedQFunctionContextGetAllFieldLabels(ctx, &labels, &num_labels));
+        for (CeedInt i = 0; i < num_labels; i++) {
+          const char          *name, *desc;
+          size_t               offset, num_values;
+          CeedContextFieldType type;
+
+          CeedCallBackend(CeedContextFieldLabelGetDescription(labels[i], &name, &offset, &num_values, &desc, &type));
+          switch (type) {
+            case CEED_CONTEXT_FIELD_BOOL:
+            case CEED_CONTEXT_FIELD_BYTE:
+            case CEED_CONTEXT_FIELD_INT8:
+              covered += num_values;
+              break;
+            case CEED_CONTEXT_FIELD_INT:
+            case CEED_CONTEXT_FIELD_INT32:
+            case CEED_CONTEXT_FIELD_FLOAT:
+              covered += 4 * num_values;
+              break;
+            default:
+              all_fixed = false;
+          }
+        }
+        if (all_fixed && covered == size && size % 4 == 0) impl->ctx_raw = true;
+        else why = "QFunction context layout differs between host (double) and GPU (float)";
+      }
+    }
+  }
+#endif
   if (why.empty()) {
     bool ok;
 
     CeedCallBackend(UploadContext(ceed, m, qf, impl, &ok));
-    if (!ok) why = "QFunction context is not an array of 8-byte entries";
+    if (!ok) why = "QFunction context is not an array of int32/double union entries";
   }
   if (!why.empty()) {
     CeedCallBackend(CeedQFunctionDestroy(&qf));
@@ -594,12 +661,19 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   std::set<std::string> seen;
   std::string           err;
 
-  code << kPrelude << "#define union struct\n";
+#ifdef CEED_SCALAR_IS_FP32
+  const bool union_ctx = false;
+#else
+  const bool union_ctx = !impl->ctx_raw;
+#endif
+  if (union_ctx) code << kPrelude << "struct CeedMetalCtxEntry { int first; float second; };\n#define union struct\n";
+  else code << kPrelude << "struct CeedMetalCtxEntry { uint w; };\n";
   if (!LoadSource(source_path, seen, code, err)) {
     CeedCallBackend(CeedQFunctionDestroy(&qf));
     return fallback(err);
   }
-  code << "#undef union\n\n";
+  if (union_ctx) code << "#undef union\n";
+  code << "\n";
   code << "kernel void ceed_metal_op(\n";
   {
     std::vector<std::string> args;
@@ -1157,6 +1231,15 @@ int CeedOperatorApplyAdd_Metal(CeedOperator op, CeedVector in_vec, CeedVector ou
       den += r[i] * r[i];
       max_abs = std::max(max_abs, std::fabs(d));
     }
+    if (m->verbose > 1 && num > 1e-6 * den) {
+      int shown = 0;
+      for (CeedSize i = 0; i < out_len && shown < 12; i++) {
+        if (std::fabs((double)g[i] - r[i]) > 1e-4 * std::sqrt(den / out_len)) {
+          fprintf(stderr, "[ceed-metal]   mismatch at %td: GPU %.6e CPU %.6e\n", i, (double)g[i], (double)r[i]);
+          shown++;
+        }
+      }
+    }
     CeedCallBackend(CeedVectorRestoreArrayRead(ref, &r));
     CeedCallBackend(CeedVectorDestroy(&ref));
     fprintf(stderr, "[ceed-metal] check %s apply %ld: rel l2 error %.3e (max abs %.3e, |ref| %.3e, n %td)\n", impl->name.c_str(), impl->applies,
@@ -1252,7 +1335,17 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
     // CPU side (everything but the operator apply): LIBXSMM when compiled in, else the plain blocked backend
     const char *cpu = getenv("CEED_METAL_CPU");
     if (!cpu || CeedInit(cpu, &ceed_cpu)) {
-      if (CeedInit("/cpu/self/xsmm/blocked", &ceed_cpu)) CeedCallBackend(CeedInit("/cpu/self/opt/blocked", &ceed_cpu));
+      // Uncompiled backends stay registered as weak stubs at CEED_MAX_BACKEND_PRIORITY, so check the priority before choosing LIBXSMM
+      size_t        n;
+      char *const  *resources;
+      CeedInt      *priorities;
+      bool          have_xsmm = false;
+
+      CeedCallBackend(CeedRegistryGetList(&n, &resources, &priorities));
+      for (size_t i = 0; i < n; i++) {
+        if (!strcmp(resources[i], "/cpu/self/xsmm/blocked") && (unsigned int)priorities[i] < CEED_MAX_BACKEND_PRIORITY) have_xsmm = true;
+      }
+      CeedCallBackend(CeedInit(have_xsmm ? "/cpu/self/xsmm/blocked" : "/cpu/self/opt/blocked", &ceed_cpu));
     }
   }
   CeedCallBackend(CeedSetDelegate(ceed, ceed_cpu));
