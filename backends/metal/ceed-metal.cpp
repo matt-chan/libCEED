@@ -56,6 +56,7 @@ struct CeedMetal {
   int                         setup_on_gpu = 0;
   int                         timing = 0;
   long                        cpu_first = 1;
+  int                         tg = 64, unroll_q = 1;
   std::string                 dump;
 };
 
@@ -103,7 +104,7 @@ struct MetalOp {
   CeedSize                    l_in_len = 0, l_out_len = 0;
   id<MTLComputePipelineState> pso = nil;
   long                        applies = 0, cpu_applies = 0;
-  double                      t_gpu = 0, t_host = 0;
+  double                      t_gpu = 0, t_host = 0, t_gpu_elem = 0;
   std::string                 name;
 };
 
@@ -644,6 +645,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   }
 
   // Quadrature point loop
+  if (m->unroll_q) code << "  #pragma unroll\n";
   code << "  for (int q = 0; q < " << Q << "; q++) {\n";
   for (size_t i = 0; i < impl->in.size(); i++) {
     const Field &f = impl->in[i];
@@ -855,8 +857,18 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     if (impl->ctx_slot >= 0) [enc setBuffer:impl->ctx offset:0 atIndex:impl->ctx_slot];
     for (auto &f : impl->out) [enc setBuffer:f.e_buf offset:0 atIndex:f.e_slot];
     {
-      NSUInteger w = std::min<NSUInteger>(64, impl->pso.maxTotalThreadsPerThreadgroup);
+      NSUInteger w = std::min<NSUInteger>(m->tg, impl->pso.maxTotalThreadsPerThreadgroup);
       [enc dispatchThreads:MTLSizeMake(impl->num_elem, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+    }
+    if (m->timing > 1) {
+      // Separate command buffers so element kernel and sum are timed apart
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      impl->t_gpu_elem += cb.GPUEndTime - cb.GPUStartTime;
+      impl->t_gpu += cb.GPUEndTime - cb.GPUStartTime;
+      cb  = [m->queue commandBuffer];
+      enc = [cb computeCommandEncoder];
     }
     for (auto &f : impl->out) {
       uint32_t n = (uint32_t)f.n_rows;
@@ -956,9 +968,11 @@ int CeedOperatorDestroy_Metal(CeedOperator op) {
     CeedCallBackend(CeedOperatorGetCeed(op, &ceed));
     CeedCallBackend(CeedGetData(ceed, &m));
     if (m->timing && impl->applies) {
-      fprintf(stderr, "[ceed-metal] timing %s: %ld applies, %d elements, wall %.3f s, GPU %.3f s (%.3f ms/apply GPU, %.3f ms/apply wall)\n",
+      fprintf(stderr,
+              "[ceed-metal] timing %s: %ld applies, %d elements, wall %.3f s, GPU %.3f s (%.3f ms/apply GPU, %.3f ms/apply element kernel, %.3f "
+              "ms/apply wall)\n",
               impl->name.c_str(), impl->applies, impl->num_elem, impl->t_host, impl->t_gpu, 1e3 * impl->t_gpu / impl->applies,
-              1e3 * impl->t_host / impl->applies);
+              1e3 * impl->t_gpu_elem / impl->applies, 1e3 * impl->t_host / impl->applies);
     }
     CeedCallBackend(CeedDestroy(&ceed));
   }
@@ -1014,6 +1028,8 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
   if (const char *s = getenv("CEED_METAL_SETUP_ON_GPU")) m->setup_on_gpu = atoi(s);
   if (const char *s = getenv("CEED_METAL_TIMING")) m->timing = atoi(s);
   if (const char *s = getenv("CEED_METAL_CPU_FIRST")) m->cpu_first = atol(s);
+  if (const char *s = getenv("CEED_METAL_TG")) m->tg = atoi(s);
+  if (const char *s = getenv("CEED_METAL_UNROLL_Q")) m->unroll_q = atoi(s);
 
   {
     // CPU side (everything but the operator apply): LIBXSMM when compiled in, else the plain blocked backend
