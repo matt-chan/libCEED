@@ -52,6 +52,7 @@ struct CeedMetal {
   long                        check   = 0;
   int                         verbose = 0;
   int                         setup_on_gpu = 0;
+  int                         timing = 0;
   std::string                 dump;
 };
 
@@ -97,6 +98,7 @@ struct MetalOp {
   CeedSize                    l_in_len = 0, l_out_len = 0;
   id<MTLComputePipelineState> pso = nil;
   long                        applies = 0;
+  double                      t_gpu = 0, t_host = 0;
   std::string                 name;
 };
 
@@ -421,7 +423,6 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
           f.P      = r.elem_size;
           f.q_comp = 1;
           if (f.P != Q) why = "EVAL_NONE field with elem_size != Q";
-          if (r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED) why = "oriented EVAL_NONE field";
           if (f.size != f.num_comp) why = "EVAL_NONE size mismatch";
         } else {
           CeedInt           Qb, ncb;
@@ -558,8 +559,9 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   for (size_t i = 0; i < impl->in.size(); i++) {
     const Field &f = impl->in[i];
 
-    if (f.eval_mode == CEED_EVAL_NONE || f.eval_mode == CEED_EVAL_WEIGHT) continue;
+    if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
     const RstrData &r = impl->rstrs[f.rstr];
+    if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
     const int       P = f.P;
 
     code << "  float u" << i << "[" << f.num_comp * P << "];\n";
@@ -602,7 +604,11 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
         break;
       case CEED_EVAL_NONE: {
         const RstrData &r = impl->rstrs[f.rstr];
-        for (int c = 0; c < f.num_comp; c++) code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c) << "];\n";
+        const bool gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
+        for (int c = 0; c < f.num_comp; c++) {
+          if (gathered) code << "    in" << i << "[" << c << "] = u" << i << "[" << c * f.P << " + q];\n";
+          else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c) << "];\n";
+        }
       } break;
       default: {
         const int P = f.P;
@@ -806,6 +812,7 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    impl->t_gpu += cb.GPUEndTime - cb.GPUStartTime;
     if (cb.status != MTLCommandBufferStatusCompleted) {
       CeedCallBackend(CeedDestroy(&ceed));
       return CeedMetalError(ceed, "Metal command buffer failed");
@@ -836,6 +843,7 @@ int CeedOperatorApplyAdd_Metal(CeedOperator op, CeedVector in_vec, CeedVector ou
   CeedSize out_len;
 
   CeedCallBackend(CeedVectorGetLength(out_vec, &out_len));
+  const double t0 = [NSDate timeIntervalSinceReferenceDate];
   CeedCallBackend(RunKernel(op, impl, m, in_vec, out_len));
   impl->applies++;
 
@@ -871,6 +879,7 @@ int CeedOperatorApplyAdd_Metal(CeedOperator op, CeedVector in_vec, CeedVector ou
   CeedCallBackend(CeedVectorGetArray(out_vec, CEED_MEM_HOST, &o));
   for (CeedSize i = 0; i < out_len; i++) o[i] += g[i];
   CeedCallBackend(CeedVectorRestoreArray(out_vec, &o));
+  impl->t_host += [NSDate timeIntervalSinceReferenceDate] - t0;
   CeedCallBackend(CeedDestroy(&ceed));
   return CEED_ERROR_SUCCESS;
 }
@@ -879,6 +888,19 @@ int CeedOperatorDestroy_Metal(CeedOperator op) {
   MetalOp *impl;
 
   CeedCallBackend(CeedOperatorGetData(op, &impl));
+  {
+    Ceed       ceed;
+    CeedMetal *m;
+
+    CeedCallBackend(CeedOperatorGetCeed(op, &ceed));
+    CeedCallBackend(CeedGetData(ceed, &m));
+    if (m->timing && impl->applies) {
+      fprintf(stderr, "[ceed-metal] timing %s: %ld applies, %d elements, wall %.3f s, GPU %.3f s (%.3f ms/apply GPU, %.3f ms/apply wall)\n",
+              impl->name.c_str(), impl->applies, impl->num_elem, impl->t_host, impl->t_gpu, 1e3 * impl->t_gpu / impl->applies,
+              1e3 * impl->t_host / impl->applies);
+    }
+    CeedCallBackend(CeedDestroy(&ceed));
+  }
   for (auto &p : impl->passive) CeedCallBackend(CeedVectorDestroy(&p.vec));
   delete impl;
   return CEED_ERROR_SUCCESS;
@@ -929,6 +951,7 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
   if (const char *s = getenv("CEED_METAL_VERBOSE")) m->verbose = atoi(s);
   if (const char *s = getenv("CEED_METAL_DUMP")) m->dump = s;
   if (const char *s = getenv("CEED_METAL_SETUP_ON_GPU")) m->setup_on_gpu = atoi(s);
+  if (const char *s = getenv("CEED_METAL_TIMING")) m->timing = atoi(s);
 
   CeedCallBackend(CeedInit("/cpu/self/opt/blocked", &ceed_cpu));
   CeedCallBackend(CeedSetDelegate(ceed, ceed_cpu));
