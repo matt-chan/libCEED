@@ -26,6 +26,8 @@
 //   CEED_METAL_DUMP=dir   write each generated kernel's source to dir
 //   CEED_METAL_SETUP_ON_GPU=1  also run operators without an active input (setup: geometric factors, quadrature data) on the GPU;
 //                         by default they stay on the CPU in fp64
+//   CEED_METAL_CPU_FIRST=n  run the first n applies of each operator on the CPU in fp64 (default 1: one-shot setup operators never
+//                         reach the GPU)
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -53,6 +55,7 @@ struct CeedMetal {
   int                         verbose = 0;
   int                         setup_on_gpu = 0;
   int                         timing = 0;
+  long                        cpu_first = 1;
   std::string                 dump;
 };
 
@@ -78,6 +81,8 @@ struct Field {
 };
 
 struct Passive {
+  bool          transposed = false;  // strided E-layout data stored as [(node * num_comp + comp) * num_elem + elem]
+  CeedInt       t_P = 0, t_nc = 0, t_ne = 0, t_strides[3] = {0, 0, 0};
   CeedVector    vec   = NULL;
   uint64_t      state = ~0ull;
   CeedSize      len   = 0;
@@ -97,7 +102,7 @@ struct MetalOp {
   size_t                      ctx_entries = 0;
   CeedSize                    l_in_len = 0, l_out_len = 0;
   id<MTLComputePipelineState> pso = nil;
-  long                        applies = 0;
+  long                        applies = 0, cpu_applies = 0;
   double                      t_gpu = 0, t_host = 0;
   std::string                 name;
 };
@@ -273,21 +278,31 @@ int AddRestriction(Ceed ceed, CeedMetal *m, MetalOp *impl, std::map<CeedElemRest
 
       CeedCallBackend(CeedElemRestrictionGetCompStride(rstr, &r.comp_stride));
       CeedCallBackend(CeedElemRestrictionGetOffsets(rstr, CEED_MEM_HOST, &offsets));
-      r.offsets = NewBufferWith(m, offsets, n * sizeof(int32_t));
+      {
+        // Element-fastest layout so that neighboring threads (elements) read neighboring words
+        std::vector<int32_t> t(n);
+        for (CeedInt e = 0; e < r.num_elem; e++)
+          for (CeedInt k = 0; k < r.elem_size; k++) t[(CeedSize)k * r.num_elem + e] = offsets[(CeedSize)e * r.elem_size + k];
+        r.offsets = NewBufferWith(m, t.data(), n * sizeof(int32_t));
+      }
       CeedCallBackend(CeedElemRestrictionRestoreOffsets(rstr, &offsets));
       if (r.type == CEED_RESTRICTION_ORIENTED) {
         const bool          *orients;
         std::vector<uint8_t> o(n);
 
         CeedCallBackend(CeedElemRestrictionGetOrientations(rstr, CEED_MEM_HOST, &orients));
-        for (CeedSize i = 0; i < n; i++) o[i] = orients[i] ? 1 : 0;
+        for (CeedInt e = 0; e < r.num_elem; e++)
+          for (CeedInt k = 0; k < r.elem_size; k++) o[(CeedSize)k * r.num_elem + e] = orients[(CeedSize)e * r.elem_size + k] ? 1 : 0;
         CeedCallBackend(CeedElemRestrictionRestoreOrientations(rstr, &orients));
         r.orients = NewBufferWith(m, o.data(), n);
       } else if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
         const CeedInt8 *curl_orients;
 
         CeedCallBackend(CeedElemRestrictionGetCurlOrientations(rstr, CEED_MEM_HOST, &curl_orients));
-        r.orients = NewBufferWith(m, curl_orients, 3 * n);
+        std::vector<int8_t> t(3 * n);
+        for (CeedInt e = 0; e < r.num_elem; e++)
+          for (CeedInt k = 0; k < 3 * r.elem_size; k++) t[(CeedSize)k * r.num_elem + e] = curl_orients[(CeedSize)e * 3 * r.elem_size + k];
+        r.orients = NewBufferWith(m, t.data(), 3 * n);
         CeedCallBackend(CeedElemRestrictionRestoreCurlOrientations(rstr, &curl_orients));
       }
     } break;
@@ -302,13 +317,15 @@ int AddRestriction(Ceed ceed, CeedMetal *m, MetalOp *impl, std::map<CeedElemRest
 }
 
 // Expression for the L-vector index of element node `node_expr`, component `comp`
-std::string LIndex(const RstrData &r, int ri, const std::string &node_expr, int comp) {
+std::string LIndex(const RstrData &r, int ri, const std::string &node_expr, int comp, bool transposed = false) {
   std::ostringstream s;
 
-  if (r.type == CEED_RESTRICTION_STRIDED) {
+  if (transposed) {
+    s << "(((" << node_expr << ") * " << r.num_comp << " + " << comp << ") * " << r.num_elem << " + e)";
+  } else if (r.type == CEED_RESTRICTION_STRIDED) {
     s << "((" << node_expr << ") * " << r.strides[0] << " + " << comp * r.strides[1] << " + e * " << r.strides[2] << ")";
   } else {
-    s << "(r" << ri << "_off[e * " << r.elem_size << " + (" << node_expr << ")] + " << comp * r.comp_stride << ")";
+    s << "(r" << ri << "_off[(" << node_expr << ") * " << r.num_elem << " + e] + " << comp * r.comp_stride << ")";
   }
   return s.str();
 }
@@ -497,6 +514,29 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     return fallback(why);
   }
 
+  // Passive vectors read only through one strided restriction are stored element-fastest
+  for (size_t pi = 0; pi < impl->passive.size(); pi++) {
+    int  rstr = -1;
+    bool ok   = true;
+
+    for (auto &f : impl->in) {
+      if (f.active || f.lvec != (int)pi) continue;
+      if (rstr == -1) rstr = f.rstr;
+      ok &= (f.rstr == rstr && f.rstr >= 0 && impl->rstrs[f.rstr].type == CEED_RESTRICTION_STRIDED);
+    }
+    if (ok && rstr >= 0) {
+      Passive        &p = impl->passive[pi];
+      const RstrData &r = impl->rstrs[rstr];
+
+      p.transposed = true;
+      p.t_P        = r.elem_size;
+      p.t_nc       = r.num_comp;
+      p.t_ne       = r.num_elem;
+      for (int k = 0; k < 3; k++) p.t_strides[k] = r.strides[k];
+    }
+  }
+  auto transposed = [&](const Field &f) { return !f.active && f.lvec >= 0 && impl->passive[f.lvec].transposed; };
+
   // Buffer slots
   int  slot = 0;
   bool has_active_in = false;
@@ -555,33 +595,44 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
 
   auto lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
 
-  // Gather element values of inputs that go through a basis
+  // Gather element values of inputs that go through a basis (once per restriction and vector)
+  std::vector<std::string>                   u_name(impl->in.size());
+  std::map<std::pair<int, std::string>, int> gathered_by;
   for (size_t i = 0; i < impl->in.size(); i++) {
     const Field &f = impl->in[i];
 
     if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
     const RstrData &r = impl->rstrs[f.rstr];
     if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
-    const int       P = f.P;
+    const int       P  = f.P;
+    const CeedInt   NE = impl->num_elem;
+    const auto      key = std::make_pair(f.rstr, lvec_name(f));
 
+    if (gathered_by.count(key)) {
+      u_name[i] = "u" + std::to_string(gathered_by[key]);
+      continue;
+    }
+    gathered_by[key] = (int)i;
+    u_name[i]        = "u" + std::to_string(i);
+    const bool tr    = transposed(f);
     code << "  float u" << i << "[" << f.num_comp * P << "];\n";
     code << "  for (int n = 0; n < " << P << "; n++) {\n";
     for (int c = 0; c < f.num_comp; c++) {
       if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
         code << "    {\n";
-        code << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[3 * (e * " << P
-             << " + n) + 1];\n";
-        code << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr << "_or[3 * (e * "
-             << P << " + n) + 0];\n";
+        code << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
+             << " + e];\n";
+        code << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 0) * "
+             << NE << " + e];\n";
         code << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
-             << "_or[3 * (e * " << P << " + n) + 2];\n";
+             << "_or[(3 * n + 2) * " << NE << " + e];\n";
         code << "      u" << i << "[" << c * P << " + n] = v;\n";
         code << "    }\n";
       } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-        code << "    u" << i << "[" << c * P << " + n] = (r" << f.rstr << "_or[e * " << P << " + n] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
+        code << "    u" << i << "[" << c * P << " + n] = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
              << LIndex(r, f.rstr, "n", c) << "];\n";
       } else {
-        code << "    u" << i << "[" << c * P << " + n] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "];\n";
+        code << "    u" << i << "[" << c * P << " + n] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, tr) << "];\n";
       }
     }
     code << "  }\n";
@@ -606,8 +657,8 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
         const RstrData &r = impl->rstrs[f.rstr];
         const bool gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
         for (int c = 0; c < f.num_comp; c++) {
-          if (gathered) code << "    in" << i << "[" << c << "] = u" << i << "[" << c * f.P << " + q];\n";
-          else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c) << "];\n";
+          if (gathered) code << "    in" << i << "[" << c << "] = " << u_name[i] << "[" << c * f.P << " + q];\n";
+          else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
         }
       } break;
       default: {
@@ -615,7 +666,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
         code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
         code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
         for (int c = 0; c < f.num_comp; c++) {
-          code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * u" << i << "[" << c * P << " + p]; in" << i << "[d * "
+          code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[" << c * P << " + p]; in" << i << "[d * "
                << f.num_comp << " + " << c << "] = s; }\n";
         }
         code << "    }\n";
@@ -647,24 +698,25 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   }
   code << "  }\n";
 
-  // Transpose orientation and write element contributions
+  // Transpose orientation and write element contributions (element-fastest)
   for (size_t i = 0; i < impl->out.size(); i++) {
-    const Field    &f = impl->out[i];
-    const RstrData &r = impl->rstrs[f.rstr];
-    const int       P = f.P, NP = f.num_comp * f.P;
+    const Field    &f  = impl->out[i];
+    const RstrData &r  = impl->rstrs[f.rstr];
+    const int       P  = f.P;
+    const CeedInt   NE = impl->num_elem;
 
     code << "  for (int c = 0; c < " << f.num_comp << "; c++) for (int n = 0; n < " << P << "; n++) {\n";
     if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
-      code << "    float s = v" << i << "[c * " << P << " + n] * (float)r" << f.rstr << "_or[3 * (e * " << P << " + n) + 1];\n";
-      code << "    if (n > 0) s += v" << i << "[c * " << P << " + n - 1] * (float)r" << f.rstr << "_or[3 * (e * " << P << " + n - 1) + 2];\n";
-      code << "    if (n < " << P - 1 << ") s += v" << i << "[c * " << P << " + n + 1] * (float)r" << f.rstr << "_or[3 * (e * " << P
-           << " + n + 1) + 0];\n";
+      code << "    float s = v" << i << "[c * " << P << " + n] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
+      code << "    if (n > 0) s += v" << i << "[c * " << P << " + n - 1] * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE << " + e];\n";
+      code << "    if (n < " << P - 1 << ") s += v" << i << "[c * " << P << " + n + 1] * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE
+           << " + e];\n";
     } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-      code << "    float s = (r" << f.rstr << "_or[e * " << P << " + n] ? -1.0f : 1.0f) * v" << i << "[c * " << P << " + n];\n";
+      code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * v" << i << "[c * " << P << " + n];\n";
     } else {
       code << "    float s = v" << i << "[c * " << P << " + n];\n";
     }
-    code << "    e_out" << i << "[e * " << NP << " + c * " << P << " + n] = s;\n";
+    code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
     code << "  }\n";
   }
   code << "}\n";
@@ -704,9 +756,9 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     for (CeedInt e = 0; e < impl->num_elem; e++) {
       for (CeedInt c = 0; c < f.num_comp; c++) {
         for (CeedInt n = 0; n < f.P; n++) {
-          CeedSize l = offsets ? (CeedSize)offsets[e * f.P + n] + (CeedSize)c * r.comp_stride
+          CeedSize l = offsets ? (CeedSize)offsets[(CeedSize)n * impl->num_elem + e] + (CeedSize)c * r.comp_stride
                                : (CeedSize)n * r.strides[0] + (CeedSize)c * r.strides[1] + (CeedSize)e * r.strides[2];
-          l_of_e[e * NP + c * f.P + n] = (int32_t)l;
+          l_of_e[((CeedSize)c * f.P + n) * impl->num_elem + e] = (int32_t)l;
           max_l                        = std::max(max_l, l + 1);
         }
       }
@@ -766,7 +818,16 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     CeedCallBackend(CeedVectorGetLength(p.vec, &p.len));
     if (!p.buf) p.buf = NewBuffer(m, p.len * sizeof(float));
     CeedCallBackend(CeedVectorGetArrayRead(p.vec, CEED_MEM_HOST, &a));
-    ToFloat(a, (float *)p.buf.contents, p.len);
+    if (p.transposed) {
+      float *t = (float *)p.buf.contents;
+      for (CeedInt e = 0; e < p.t_ne; e++)
+        for (CeedInt c = 0; c < p.t_nc; c++)
+          for (CeedInt n = 0; n < p.t_P; n++)
+            t[((CeedSize)n * p.t_nc + c) * p.t_ne + e] =
+                (float)a[(CeedSize)n * p.t_strides[0] + (CeedSize)c * p.t_strides[1] + (CeedSize)e * p.t_strides[2]];
+    } else {
+      ToFloat(a, (float *)p.buf.contents, p.len);
+    }
     CeedCallBackend(CeedVectorRestoreArrayRead(p.vec, &a));
     p.state = state;
   }
@@ -830,8 +891,8 @@ int CeedOperatorApplyAdd_Metal(CeedOperator op, CeedVector in_vec, CeedVector ou
   CeedCallBackend(CeedOperatorGetCeed(op, &ceed));
   CeedCallBackend(CeedGetData(ceed, &m));
   CeedCallBackend(CeedOperatorGetData(op, &impl));
-  if (!impl->built) CeedCallBackend(BuildKernel(op, impl));
-  if (impl->use_fallback || out_vec == CEED_VECTOR_NONE) {
+  if (!impl->built && impl->cpu_applies++ >= m->cpu_first) CeedCallBackend(BuildKernel(op, impl));
+  if (!impl->built || impl->use_fallback || out_vec == CEED_VECTOR_NONE) {
     CeedOperator op_fallback;
 
     CeedCallBackend(CeedOperatorGetFallback(op, &op_fallback));
@@ -952,6 +1013,7 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
   if (const char *s = getenv("CEED_METAL_DUMP")) m->dump = s;
   if (const char *s = getenv("CEED_METAL_SETUP_ON_GPU")) m->setup_on_gpu = atoi(s);
   if (const char *s = getenv("CEED_METAL_TIMING")) m->timing = atoi(s);
+  if (const char *s = getenv("CEED_METAL_CPU_FIRST")) m->cpu_first = atol(s);
 
   {
     // CPU side (everything but the operator apply): LIBXSMM when compiled in, else the plain blocked backend
