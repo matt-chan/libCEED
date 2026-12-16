@@ -29,10 +29,10 @@
 //   CEED_METAL_CPU_FIRST=n  run the first n applies of each operator on the CPU in fp64 (default 1: one-shot setup operators never
 //                         reach the GPU)
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 #include <ceed.h>
 #include <ceed/backend.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <cmath>
 #include <cstdio>
@@ -48,33 +48,33 @@
 namespace {
 
 struct CeedMetal {
-  id<MTLDevice>               device  = nil;
-  id<MTLCommandQueue>         queue   = nil;
-  id<MTLComputePipelineState> scatter = nil;
-  long                        check   = 0;
-  int                         verbose = 0;
+  id<MTLDevice>               device       = nil;
+  id<MTLCommandQueue>         queue        = nil;
+  id<MTLComputePipelineState> scatter      = nil;
+  long                        check        = 0;
+  int                         verbose      = 0;
   int                         setup_on_gpu = 0;
-  int                         timing = 0;
-  long                        cpu_first = 1;
+  int                         timing       = 0;
+  long                        cpu_first    = 1;
   int                         tg = 64, unroll_q = 1, coop = 2;
   std::string                 dump;
 };
 
 struct RstrData {
-  CeedRestrictionType type = CEED_RESTRICTION_STANDARD;
+  CeedRestrictionType type     = CEED_RESTRICTION_STANDARD;
   CeedInt             num_elem = 0, elem_size = 0, num_comp = 0, comp_stride = 0, strides[3] = {0, 0, 0};
-  CeedSize            l_size = 0;
+  CeedSize            l_size  = 0;
   id<MTLBuffer>       offsets = nil, orients = nil;  // orients: uchar per node (oriented) or char triple per node (curl-oriented)
   int                 offsets_slot = -1, orients_slot = -1;
 };
 
 struct Field {
-  bool         active = false;
+  bool         active    = false;
   CeedEvalMode eval_mode = CEED_EVAL_NONE;
   CeedInt      num_comp = 1, P = 0, q_comp = 1, size = 0;
-  int          rstr = -1;    // index into MetalOp::rstrs
+  int          rstr     = -1;  // index into MetalOp::rstrs
   CeedSize     B_offset = -1;  // into the B buffer (floats): basis matrix, or weights for CEED_EVAL_WEIGHT
-  int          lvec = -1;    // passive input: index into MetalOp::passive
+  int          lvec     = -1;  // passive input: index into MetalOp::passive
   // Active output
   id<MTLBuffer> e_buf = nil, row_ptr = nil, col_idx = nil;
   int           e_slot = -1;
@@ -99,11 +99,11 @@ struct MetalOp {
   std::vector<Passive>        passive;
   id<MTLBuffer>               B = nil, ctx = nil, l_in = nil, l_out = nil;
   int                         B_slot = -1, ctx_slot = -1, l_in_slot = -1;
-  uint64_t                    ctx_state = ~0ull;
+  uint64_t                    ctx_state   = ~0ull;
   size_t                      ctx_entries = 0;
-  bool                        ctx_raw = false;  // context copied byte for byte as 4-byte words (no CeedScalar fields)
+  bool                        ctx_raw     = false;  // context copied byte for byte as 4-byte words (no CeedScalar fields)
   CeedSize                    l_in_len = 0, l_out_len = 0;
-  id<MTLComputePipelineState> pso = nil;
+  id<MTLComputePipelineState> pso    = nil;
   int                         coop_E = 0, coop_S = 0;
   id<MTLComputePipelineState> v_pso[2] = {nil, nil};
   int                         v_E[2] = {0, 0}, v_tries[2] = {0, 0}, chosen = -1;
@@ -151,7 +151,7 @@ int CeedMetalError(Ceed ceed, const std::string &msg) { return CeedError(ceed, C
 
 // Inline quoted includes; drop system and libCEED includes (the prelude provides those definitions)
 bool LoadSource(const std::string &path, std::set<std::string> &seen, std::ostringstream &out, std::string &err) {
-  char  real[PATH_MAX];
+  char real[PATH_MAX];
   if (!realpath(path.c_str(), real)) {
     err = "cannot resolve QFunction source " + path;
     return false;
@@ -264,7 +264,7 @@ int UploadContext(Ceed ceed, CeedMetal *m, CeedQFunction qf, MetalOp *impl, bool
 // Restriction data, shared by fields that use the same CeedElemRestriction
 int AddRestriction(Ceed ceed, CeedMetal *m, MetalOp *impl, std::map<CeedElemRestriction, int> &known, CeedElemRestriction rstr, int *index,
                    bool *ok) {
-  *ok = true;
+  *ok     = true;
   auto it = known.find(rstr);
   if (it != known.end()) {
     *index = it->second;
@@ -360,7 +360,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
 
   CeedCallBackend(CeedOperatorGetCeed(op, &ceed));
   CeedCallBackend(CeedGetData(ceed, &m));
-  impl->built = true;
+  impl->built   = true;
   auto fallback = [&](const std::string &why) {
     impl->use_fallback = true;
     if (m->verbose) fprintf(stderr, "[ceed-metal] operator %s on CPU: %s\n", impl->name.c_str(), why.c_str());
@@ -391,12 +391,12 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     return fallback("QFunction has no source");
   }
 
-  std::map<CeedElemRestriction, int>           rstr_index;
-  std::map<CeedVector, int>                    passive_index;
+  std::map<CeedElemRestriction, int>            rstr_index;
+  std::map<CeedVector, int>                     passive_index;
   std::map<std::pair<CeedBasis, int>, CeedSize> B_index;
-  std::vector<float>                           B;
-  std::string                                  why;
-  const CeedInt                                Q = impl->Q;
+  std::vector<float>                            B;
+  std::string                                   why;
+  const CeedInt                                 Q = impl->Q;
 
   auto field = [&](CeedOperatorField opf, CeedQFunctionField qff, bool is_input, Field &f) -> int {
     CeedElemRestriction rstr  = NULL;
@@ -428,7 +428,8 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
       CeedVector w;
 
       CeedCallBackend(CeedBasisGetNumQuadraturePoints(basis, &Qb));
-      if (Qb != Q) why = "weight basis Q mismatch";
+      if (Qb != Q)
+        why = "weight basis Q mismatch";
       else {
         auto key = std::make_pair(basis, (int)CEED_EVAL_WEIGHT);
         auto it  = B_index.find(key);
@@ -450,11 +451,14 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     } else {
       bool ok;
 
-      if (rstr == CEED_ELEMRESTRICTION_NONE || !rstr) why = "field without restriction";
+      if (rstr == CEED_ELEMRESTRICTION_NONE || !rstr)
+        why = "field without restriction";
       else {
         CeedCallBackend(AddRestriction(ceed, m, impl, rstr_index, rstr, &f.rstr, &ok));
-        if (!ok) why = "unsupported restriction";
-        else if (impl->rstrs[f.rstr].num_elem != impl->num_elem) why = "restriction element count mismatch";
+        if (!ok)
+          why = "unsupported restriction";
+        else if (impl->rstrs[f.rstr].num_elem != impl->num_elem)
+          why = "restriction element count mismatch";
       }
       if (why.empty()) {
         const RstrData &r = impl->rstrs[f.rstr];
@@ -569,8 +573,10 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
               all_fixed = false;
           }
         }
-        if (all_fixed && covered == size && size % 4 == 0) impl->ctx_raw = true;
-        else why = "QFunction context layout differs between host (double) and GPU (float)";
+        if (all_fixed && covered == size && size % 4 == 0)
+          impl->ctx_raw = true;
+        else
+          why = "QFunction context layout differs between host (double) and GPU (float)";
       }
     }
   }
@@ -610,7 +616,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   auto transposed = [&](const Field &f) { return !f.active && f.lvec >= 0 && impl->passive[f.lvec].transposed; };
 
   // Buffer slots
-  int  slot = 0;
+  int  slot          = 0;
   bool has_active_in = false;
   for (auto &f : impl->in) has_active_in |= f.active;
   if (has_active_in) impl->l_in_slot = slot++;
@@ -619,8 +625,8 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
     if (r.offsets) r.offsets_slot = slot++;
     if (r.orients) r.orients_slot = slot++;
   }
-  impl->B       = NewBufferWith(m, B.data(), B.size() * sizeof(float));
-  impl->B_slot  = slot++;
+  impl->B      = NewBufferWith(m, B.data(), B.size() * sizeof(float));
+  impl->B_slot = slot++;
   if (impl->ctx_entries) impl->ctx_slot = slot++;
   for (auto &f : impl->out) f.e_slot = slot++;
   if (slot > 31) {
@@ -654,370 +660,381 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
   // Variant 0: one thread per element; variant 1: cooperative. With CEED_METAL_COOP=2 (default) both are built and the faster one
   // is picked from the GPU times of the first applies; 1 or 0 forces one.
   for (int variant = (m->coop == 1 && E_coop) ? 1 : 0; variant < ((m->coop && E_coop) ? 2 : 1); variant++)
-  for (int E = variant ? E_coop : 0;; E = E / 2) {
-    const bool coop = E > 0;
-  // Generate kernel source
-  std::ostringstream code;
-  std::set<std::string> seen;
-  std::string           err;
+    for (int E = variant ? E_coop : 0;; E = E / 2) {
+      const bool coop = E > 0;
+      // Generate kernel source
+      std::ostringstream    code;
+      std::set<std::string> seen;
+      std::string           err;
 
 #ifdef CEED_SCALAR_IS_FP32
-  const bool union_ctx = false;
+      const bool union_ctx = false;
 #else
-  const bool union_ctx = !impl->ctx_raw;
+      const bool union_ctx = !impl->ctx_raw;
 #endif
-  if (union_ctx) code << kPrelude << "struct CeedMetalCtxEntry { int first; float second; };\n#define union struct\n";
-  else code << kPrelude << "struct CeedMetalCtxEntry { uint w; };\n";
-  if (!LoadSource(source_path, seen, code, err)) {
-    CeedCallBackend(CeedQFunctionDestroy(&qf));
-    return fallback(err);
-  }
-  if (union_ctx) code << "#undef union\n";
-  code << "\n";
-  code << "kernel void ceed_metal_op(\n";
-  {
-    std::vector<std::string> args;
-    if (impl->l_in_slot >= 0) args.push_back("device const float *l_in [[buffer(" + std::to_string(impl->l_in_slot) + ")]]");
-    for (size_t i = 0; i < impl->passive.size(); i++)
-      args.push_back("device const float *l_p" + std::to_string(i) + " [[buffer(" + std::to_string(impl->passive[i].slot) + ")]]");
-    for (size_t i = 0; i < impl->rstrs.size(); i++) {
-      const RstrData &r = impl->rstrs[i];
-      if (r.offsets) args.push_back("device const int *r" + std::to_string(i) + "_off [[buffer(" + std::to_string(r.offsets_slot) + ")]]");
-      if (r.orients)
-        args.push_back(std::string("device const ") + (r.type == CEED_RESTRICTION_ORIENTED ? "uchar" : "char") + " *r" + std::to_string(i) +
-                       "_or [[buffer(" + std::to_string(r.orients_slot) + ")]]");
-    }
-    args.push_back("constant float *B [[buffer(" + std::to_string(impl->B_slot) + ")]]");
-    if (impl->ctx_slot >= 0) args.push_back("constant CeedMetalCtxEntry *ctx_g [[buffer(" + std::to_string(impl->ctx_slot) + ")]]");
-    for (size_t i = 0; i < impl->out.size(); i++)
-      args.push_back("device float *e_out" + std::to_string(i) + " [[buffer(" + std::to_string(impl->out[i].e_slot) + ")]]");
-    if (coop) {
-      args.push_back("uint tg_id [[threadgroup_position_in_grid]]");
-      args.push_back("uint lid [[thread_index_in_threadgroup]]");
-    } else {
-      args.push_back("uint e [[thread_position_in_grid]]");
-    }
-    for (size_t i = 0; i < args.size(); i++) code << "    " << args[i] << (i + 1 < args.size() ? ",\n" : ") {\n");
-  }
-  if (coop) {
-    const CeedInt NE = impl->num_elem;
-    auto          lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
-    code << "  const uint el = lid % " << E << ", slot = lid / " << E << ";\n";
-    code << "  const uint e = tg_id * " << E << " + el;\n";
-    code << "  const bool valid = e < " << NE << ";\n";
-    if (impl->ctx_slot >= 0) {
-      code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
-      code << "  for (int k = 0; k < " << impl->ctx_entries << "; k++) ctx[k] = ctx_g[k];\n";
-    }
-    // Phase 1: gather (one thread per node)
-    std::vector<std::string>                   u_name(impl->in.size());
-    std::map<std::pair<int, std::string>, int> gathered_by;
-    std::ostringstream                         ph1;
-    for (size_t i = 0; i < impl->in.size(); i++) {
-      const Field &f = impl->in[i];
-
-      if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
-      const RstrData &r = impl->rstrs[f.rstr];
-      if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
-      const int  P   = f.P;
-      const auto key = std::make_pair(f.rstr, lvec_name(f));
-
-      if (gathered_by.count(key)) {
-        u_name[i] = "u_s" + std::to_string(gathered_by[key]);
-        continue;
+      if (union_ctx)
+        code << kPrelude << "struct CeedMetalCtxEntry { int first; float second; };\n#define union struct\n";
+      else
+        code << kPrelude << "struct CeedMetalCtxEntry { uint w; };\n";
+      if (!LoadSource(source_path, seen, code, err)) {
+        CeedCallBackend(CeedQFunctionDestroy(&qf));
+        return fallback(err);
       }
-      gathered_by[key] = (int)i;
-      u_name[i]        = "u_s" + std::to_string(i);
-      code << "  threadgroup float u_s" << i << "[" << f.num_comp * P * E << "];\n";
-      ph1 << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
-      for (int c = 0; c < f.num_comp; c++) {
-        std::string dst = "u_s" + std::to_string(i) + "[(" + std::to_string(c * P) + " + n) * " + std::to_string(E) + " + el]";
-        if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
-          ph1 << "    {\n";
-          ph1 << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
-              << " + e];\n";
-          ph1 << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr
-              << "_or[(3 * n + 0) * " << NE << " + e];\n";
-          ph1 << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
-              << "_or[(3 * n + 2) * " << NE << " + e];\n";
-          ph1 << "      " << dst << " = v;\n    }\n";
-        } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-          ph1 << "    " << dst << " = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
-              << LIndex(r, f.rstr, "n", c) << "];\n";
+      if (union_ctx) code << "#undef union\n";
+      code << "\n";
+      code << "kernel void ceed_metal_op(\n";
+      {
+        std::vector<std::string> args;
+        if (impl->l_in_slot >= 0) args.push_back("device const float *l_in [[buffer(" + std::to_string(impl->l_in_slot) + ")]]");
+        for (size_t i = 0; i < impl->passive.size(); i++)
+          args.push_back("device const float *l_p" + std::to_string(i) + " [[buffer(" + std::to_string(impl->passive[i].slot) + ")]]");
+        for (size_t i = 0; i < impl->rstrs.size(); i++) {
+          const RstrData &r = impl->rstrs[i];
+          if (r.offsets) args.push_back("device const int *r" + std::to_string(i) + "_off [[buffer(" + std::to_string(r.offsets_slot) + ")]]");
+          if (r.orients)
+            args.push_back(std::string("device const ") + (r.type == CEED_RESTRICTION_ORIENTED ? "uchar" : "char") + " *r" + std::to_string(i) +
+                           "_or [[buffer(" + std::to_string(r.orients_slot) + ")]]");
+        }
+        args.push_back("constant float *B [[buffer(" + std::to_string(impl->B_slot) + ")]]");
+        if (impl->ctx_slot >= 0) args.push_back("constant CeedMetalCtxEntry *ctx_g [[buffer(" + std::to_string(impl->ctx_slot) + ")]]");
+        for (size_t i = 0; i < impl->out.size(); i++)
+          args.push_back("device float *e_out" + std::to_string(i) + " [[buffer(" + std::to_string(impl->out[i].e_slot) + ")]]");
+        if (coop) {
+          args.push_back("uint tg_id [[threadgroup_position_in_grid]]");
+          args.push_back("uint lid [[thread_index_in_threadgroup]]");
         } else {
-          ph1 << "    " << dst << " = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, transposed(f)) << "];\n";
+          args.push_back("uint e [[thread_position_in_grid]]");
         }
+        for (size_t i = 0; i < args.size(); i++) code << "    " << args[i] << (i + 1 < args.size() ? ",\n" : ") {\n");
       }
-      ph1 << "  }\n";
-    }
-    for (size_t i = 0; i < impl->out.size(); i++) {
-      const Field &f = impl->out[i];
-      code << "  threadgroup float o_s" << i << "[" << f.size * Q * E << "];\n";
-      code << "  threadgroup float v_s" << i << "[" << f.num_comp * f.P * E << "];\n";
-    }
-    code << ph1.str();
-    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
-    // Phase 2: one thread per quadrature point
-    code << "  if (valid && slot < " << Q << ") {\n    const int q = slot;\n";
-    for (size_t i = 0; i < impl->in.size(); i++) {
-      const Field &f = impl->in[i];
+      if (coop) {
+        const CeedInt NE        = impl->num_elem;
+        auto          lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
+        code << "  const uint el = lid % " << E << ", slot = lid / " << E << ";\n";
+        code << "  const uint e = tg_id * " << E << " + el;\n";
+        code << "  const bool valid = e < " << NE << ";\n";
+        if (impl->ctx_slot >= 0) {
+          code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
+          code << "  for (int k = 0; k < " << impl->ctx_entries << "; k++) ctx[k] = ctx_g[k];\n";
+        }
+        // Phase 1: gather (one thread per node)
+        std::vector<std::string>                   u_name(impl->in.size());
+        std::map<std::pair<int, std::string>, int> gathered_by;
+        std::ostringstream                         ph1;
+        for (size_t i = 0; i < impl->in.size(); i++) {
+          const Field &f = impl->in[i];
 
-      code << "    float in" << i << "[" << f.size << "];\n";
-      switch (f.eval_mode) {
-        case CEED_EVAL_WEIGHT:
-          code << "    in" << i << "[0] = B[" << f.B_offset << " + q];\n";
-          break;
-        case CEED_EVAL_NONE: {
-          const RstrData &r        = impl->rstrs[f.rstr];
-          const bool      gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
-          for (int c = 0; c < f.num_comp; c++) {
-            if (gathered) code << "    in" << i << "[" << c << "] = " << u_name[i] << "[(" << c * f.P << " + q) * " << E << " + el];\n";
-            else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
+          if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
+          const RstrData &r = impl->rstrs[f.rstr];
+          if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
+          const int  P   = f.P;
+          const auto key = std::make_pair(f.rstr, lvec_name(f));
+
+          if (gathered_by.count(key)) {
+            u_name[i] = "u_s" + std::to_string(gathered_by[key]);
+            continue;
           }
-        } break;
-        default: {
-          const int P = f.P;
-          code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
-          code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
+          gathered_by[key] = (int)i;
+          u_name[i]        = "u_s" + std::to_string(i);
+          code << "  threadgroup float u_s" << i << "[" << f.num_comp * P * E << "];\n";
+          ph1 << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
           for (int c = 0; c < f.num_comp; c++) {
-            code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[(" << c * P << " + p) * " << E
-                 << " + el]; in" << i << "[d * " << f.num_comp << " + " << c << "] = s; }\n";
+            std::string dst = "u_s" + std::to_string(i) + "[(" + std::to_string(c * P) + " + n) * " + std::to_string(E) + " + el]";
+            if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+              ph1 << "    {\n";
+              ph1 << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
+                  << " + e];\n";
+              ph1 << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr
+                  << "_or[(3 * n + 0) * " << NE << " + e];\n";
+              ph1 << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
+                  << "_or[(3 * n + 2) * " << NE << " + e];\n";
+              ph1 << "      " << dst << " = v;\n    }\n";
+            } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+              ph1 << "    " << dst << " = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
+                  << LIndex(r, f.rstr, "n", c) << "];\n";
+            } else {
+              ph1 << "    " << dst << " = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, transposed(f)) << "];\n";
+            }
           }
-          code << "    }\n";
+          ph1 << "  }\n";
         }
-      }
-    }
-    for (size_t i = 0; i < impl->out.size(); i++) code << "    float out" << i << "[" << impl->out[i].size << "];\n";
-    code << "    const CeedScalar *ins[" << std::max<size_t>(impl->in.size(), 1) << "] = {";
-    for (size_t i = 0; i < impl->in.size(); i++) code << (i ? ", " : "") << "in" << i;
-    code << "};\n";
-    code << "    CeedScalar *outs[" << std::max<size_t>(impl->out.size(), 1) << "] = {";
-    for (size_t i = 0; i < impl->out.size(); i++) code << (i ? ", " : "") << "out" << i;
-    code << "};\n";
-    code << "    " << kernel_name << "(" << (impl->ctx_slot >= 0 ? "(void *)ctx" : "(void *)0") << ", 1, ins, outs);\n";
-    for (size_t i = 0; i < impl->out.size(); i++)
-      code << "    for (int k = 0; k < " << impl->out[i].size << "; k++) o_s" << i << "[(k * " << Q << " + q) * " << E << " + el] = out" << i
-           << "[k];\n";
-    code << "  }\n";
-    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
-    // Phase 3: transpose basis, one thread per node
-    for (size_t i = 0; i < impl->out.size(); i++) {
-      const Field &f = impl->out[i];
-      const int    P = f.P;
-
-      code << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
-      for (int c = 0; c < f.num_comp; c++) {
-        if (f.eval_mode == CEED_EVAL_NONE) {
-          code << "    v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = o_s" << i << "[(" << c << " * " << Q << " + n) * " << E << " + el];\n";
-        } else {
-          code << "    {\n      float s = 0.0f;\n";
-          code << "      for (int d = 0; d < " << f.q_comp << "; d++) for (int q = 0; q < " << Q << "; q++)\n";
-          code << "        s += B[" << f.B_offset << " + q * " << P << " + d * " << P * Q << " + n] * o_s" << i << "[((d * " << f.num_comp << " + " << c
-               << ") * " << Q << " + q) * " << E << " + el];\n";
-          code << "      v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = s;\n    }\n";
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field &f = impl->out[i];
+          code << "  threadgroup float o_s" << i << "[" << f.size * Q * E << "];\n";
+          code << "  threadgroup float v_s" << i << "[" << f.num_comp * f.P * E << "];\n";
         }
-      }
-      code << "  }\n";
-    }
-    code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
-    // Phase 4: transpose orientation and write element contributions (element-fastest)
-    for (size_t i = 0; i < impl->out.size(); i++) {
-      const Field    &f = impl->out[i];
-      const RstrData &r = impl->rstrs[f.rstr];
-      const int       P = f.P;
-      auto            V = [&](const std::string &idx) { return "v_s" + std::to_string(i) + "[(c * " + std::to_string(P) + " + " + idx + ") * " + std::to_string(E) + " + el]"; };
+        code << ph1.str();
+        code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+        // Phase 2: one thread per quadrature point
+        code << "  if (valid && slot < " << Q << ") {\n    const int q = slot;\n";
+        for (size_t i = 0; i < impl->in.size(); i++) {
+          const Field &f = impl->in[i];
 
-      code << "  if (valid && slot < " << P << ") for (int c = 0; c < " << f.num_comp << "; c++) {\n    const int n = slot;\n";
-      if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
-        code << "    float s = " << V("n") << " * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
-        code << "    if (n > 0) s += " << V("n - 1") << " * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE << " + e];\n";
-        code << "    if (n < " << P - 1 << ") s += " << V("n + 1") << " * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE << " + e];\n";
-      } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-        code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << V("n") << ";\n";
+          code << "    float in" << i << "[" << f.size << "];\n";
+          switch (f.eval_mode) {
+            case CEED_EVAL_WEIGHT:
+              code << "    in" << i << "[0] = B[" << f.B_offset << " + q];\n";
+              break;
+            case CEED_EVAL_NONE: {
+              const RstrData &r        = impl->rstrs[f.rstr];
+              const bool      gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
+              for (int c = 0; c < f.num_comp; c++) {
+                if (gathered)
+                  code << "    in" << i << "[" << c << "] = " << u_name[i] << "[(" << c * f.P << " + q) * " << E << " + el];\n";
+                else
+                  code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
+              }
+            } break;
+            default: {
+              const int P = f.P;
+              code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
+              code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
+              for (int c = 0; c < f.num_comp; c++) {
+                code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[(" << c * P << " + p) * " << E
+                     << " + el]; in" << i << "[d * " << f.num_comp << " + " << c << "] = s; }\n";
+              }
+              code << "    }\n";
+            }
+          }
+        }
+        for (size_t i = 0; i < impl->out.size(); i++) code << "    float out" << i << "[" << impl->out[i].size << "];\n";
+        code << "    const CeedScalar *ins[" << std::max<size_t>(impl->in.size(), 1) << "] = {";
+        for (size_t i = 0; i < impl->in.size(); i++) code << (i ? ", " : "") << "in" << i;
+        code << "};\n";
+        code << "    CeedScalar *outs[" << std::max<size_t>(impl->out.size(), 1) << "] = {";
+        for (size_t i = 0; i < impl->out.size(); i++) code << (i ? ", " : "") << "out" << i;
+        code << "};\n";
+        code << "    " << kernel_name << "(" << (impl->ctx_slot >= 0 ? "(void *)ctx" : "(void *)0") << ", 1, ins, outs);\n";
+        for (size_t i = 0; i < impl->out.size(); i++)
+          code << "    for (int k = 0; k < " << impl->out[i].size << "; k++) o_s" << i << "[(k * " << Q << " + q) * " << E << " + el] = out" << i
+               << "[k];\n";
+        code << "  }\n";
+        code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+        // Phase 3: transpose basis, one thread per node
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field &f = impl->out[i];
+          const int    P = f.P;
+
+          code << "  if (valid && slot < " << P << ") {\n    const int n = slot;\n";
+          for (int c = 0; c < f.num_comp; c++) {
+            if (f.eval_mode == CEED_EVAL_NONE) {
+              code << "    v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = o_s" << i << "[(" << c << " * " << Q << " + n) * " << E
+                   << " + el];\n";
+            } else {
+              code << "    {\n      float s = 0.0f;\n";
+              code << "      for (int d = 0; d < " << f.q_comp << "; d++) for (int q = 0; q < " << Q << "; q++)\n";
+              code << "        s += B[" << f.B_offset << " + q * " << P << " + d * " << P * Q << " + n] * o_s" << i << "[((d * " << f.num_comp
+                   << " + " << c << ") * " << Q << " + q) * " << E << " + el];\n";
+              code << "      v_s" << i << "[(" << c * P << " + n) * " << E << " + el] = s;\n    }\n";
+            }
+          }
+          code << "  }\n";
+        }
+        code << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+        // Phase 4: transpose orientation and write element contributions (element-fastest)
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field    &f = impl->out[i];
+          const RstrData &r = impl->rstrs[f.rstr];
+          const int       P = f.P;
+          auto            V = [&](const std::string &idx) {
+            return "v_s" + std::to_string(i) + "[(c * " + std::to_string(P) + " + " + idx + ") * " + std::to_string(E) + " + el]";
+          };
+
+          code << "  if (valid && slot < " << P << ") for (int c = 0; c < " << f.num_comp << "; c++) {\n    const int n = slot;\n";
+          if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+            code << "    float s = " << V("n") << " * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
+            code << "    if (n > 0) s += " << V("n - 1") << " * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE << " + e];\n";
+            code << "    if (n < " << P - 1 << ") s += " << V("n + 1") << " * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE << " + e];\n";
+          } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+            code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << V("n") << ";\n";
+          } else {
+            code << "    float s = " << V("n") << ";\n";
+          }
+          code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
+          code << "  }\n";
+        }
+        code << "}\n";
       } else {
-        code << "    float s = " << V("n") << ";\n";
-      }
-      code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
-      code << "  }\n";
-    }
-    code << "}\n";
-  } else {
-  code << "  if (e >= " << impl->num_elem << ") return;\n";
-  if (impl->ctx_slot >= 0) {
-    code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
-    code << "  for (int k = 0; k < " << impl->ctx_entries << "; k++) ctx[k] = ctx_g[k];\n";
-  }
-
-  auto lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
-
-  // Gather element values of inputs that go through a basis (once per restriction and vector)
-  std::vector<std::string>                   u_name(impl->in.size());
-  std::map<std::pair<int, std::string>, int> gathered_by;
-  for (size_t i = 0; i < impl->in.size(); i++) {
-    const Field &f = impl->in[i];
-
-    if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
-    const RstrData &r = impl->rstrs[f.rstr];
-    if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
-    const int       P  = f.P;
-    const CeedInt   NE = impl->num_elem;
-    const auto      key = std::make_pair(f.rstr, lvec_name(f));
-
-    if (gathered_by.count(key)) {
-      u_name[i] = "u" + std::to_string(gathered_by[key]);
-      continue;
-    }
-    gathered_by[key] = (int)i;
-    u_name[i]        = "u" + std::to_string(i);
-    const bool tr    = transposed(f);
-    code << "  float u" << i << "[" << f.num_comp * P << "];\n";
-    code << "  for (int n = 0; n < " << P << "; n++) {\n";
-    for (int c = 0; c < f.num_comp; c++) {
-      if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
-        code << "    {\n";
-        code << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
-             << " + e];\n";
-        code << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 0) * "
-             << NE << " + e];\n";
-        code << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
-             << "_or[(3 * n + 2) * " << NE << " + e];\n";
-        code << "      u" << i << "[" << c * P << " + n] = v;\n";
-        code << "    }\n";
-      } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-        code << "    u" << i << "[" << c * P << " + n] = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
-             << LIndex(r, f.rstr, "n", c) << "];\n";
-      } else {
-        code << "    u" << i << "[" << c * P << " + n] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, tr) << "];\n";
-      }
-    }
-    code << "  }\n";
-  }
-  for (size_t i = 0; i < impl->out.size(); i++) {
-    const Field &f = impl->out[i];
-    code << "  float v" << i << "[" << f.num_comp * f.P << "];\n";
-    code << "  for (int k = 0; k < " << f.num_comp * f.P << "; k++) v" << i << "[k] = 0.0f;\n";
-  }
-
-  // Quadrature point loop
-  if (m->unroll_q) code << "  #pragma unroll\n";
-  code << "  for (int q = 0; q < " << Q << "; q++) {\n";
-  for (size_t i = 0; i < impl->in.size(); i++) {
-    const Field &f = impl->in[i];
-
-    code << "    float in" << i << "[" << f.size << "];\n";
-    switch (f.eval_mode) {
-      case CEED_EVAL_WEIGHT:
-        code << "    in" << i << "[0] = B[" << f.B_offset << " + q];\n";
-        break;
-      case CEED_EVAL_NONE: {
-        const RstrData &r = impl->rstrs[f.rstr];
-        const bool gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
-        for (int c = 0; c < f.num_comp; c++) {
-          if (gathered) code << "    in" << i << "[" << c << "] = " << u_name[i] << "[" << c * f.P << " + q];\n";
-          else code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
+        code << "  if (e >= " << impl->num_elem << ") return;\n";
+        if (impl->ctx_slot >= 0) {
+          code << "  CeedMetalCtxEntry ctx[" << impl->ctx_entries << "];\n";
+          code << "  for (int k = 0; k < " << impl->ctx_entries << "; k++) ctx[k] = ctx_g[k];\n";
         }
-      } break;
-      default: {
-        const int P = f.P;
-        code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
-        code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
-        for (int c = 0; c < f.num_comp; c++) {
-          code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[" << c * P << " + p]; in" << i << "[d * "
-               << f.num_comp << " + " << c << "] = s; }\n";
+
+        auto lvec_name = [&](const Field &f) { return f.active ? std::string("l_in") : "l_p" + std::to_string(f.lvec); };
+
+        // Gather element values of inputs that go through a basis (once per restriction and vector)
+        std::vector<std::string>                   u_name(impl->in.size());
+        std::map<std::pair<int, std::string>, int> gathered_by;
+        for (size_t i = 0; i < impl->in.size(); i++) {
+          const Field &f = impl->in[i];
+
+          if (f.eval_mode == CEED_EVAL_WEIGHT) continue;
+          const RstrData &r = impl->rstrs[f.rstr];
+          if (f.eval_mode == CEED_EVAL_NONE && r.type != CEED_RESTRICTION_ORIENTED && r.type != CEED_RESTRICTION_CURL_ORIENTED) continue;
+          const int     P   = f.P;
+          const CeedInt NE  = impl->num_elem;
+          const auto    key = std::make_pair(f.rstr, lvec_name(f));
+
+          if (gathered_by.count(key)) {
+            u_name[i] = "u" + std::to_string(gathered_by[key]);
+            continue;
+          }
+          gathered_by[key] = (int)i;
+          u_name[i]        = "u" + std::to_string(i);
+          const bool tr    = transposed(f);
+          code << "  float u" << i << "[" << f.num_comp * P << "];\n";
+          code << "  for (int n = 0; n < " << P << "; n++) {\n";
+          for (int c = 0; c < f.num_comp; c++) {
+            if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+              code << "    {\n";
+              code << "      float v = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c) << "] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE
+                   << " + e];\n";
+              code << "      if (n > 0) v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n - 1", c) << "] * (float)r" << f.rstr
+                   << "_or[(3 * n + 0) * " << NE << " + e];\n";
+              code << "      if (n < " << P - 1 << ") v += " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n + 1", c) << "] * (float)r" << f.rstr
+                   << "_or[(3 * n + 2) * " << NE << " + e];\n";
+              code << "      u" << i << "[" << c * P << " + n] = v;\n";
+              code << "    }\n";
+            } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+              code << "    u" << i << "[" << c * P << " + n] = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * " << lvec_name(f) << "["
+                   << LIndex(r, f.rstr, "n", c) << "];\n";
+            } else {
+              code << "    u" << i << "[" << c * P << " + n] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "n", c, tr) << "];\n";
+            }
+          }
+          code << "  }\n";
         }
-        code << "    }\n";
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field &f = impl->out[i];
+          code << "  float v" << i << "[" << f.num_comp * f.P << "];\n";
+          code << "  for (int k = 0; k < " << f.num_comp * f.P << "; k++) v" << i << "[k] = 0.0f;\n";
+        }
+
+        // Quadrature point loop
+        if (m->unroll_q) code << "  #pragma unroll\n";
+        code << "  for (int q = 0; q < " << Q << "; q++) {\n";
+        for (size_t i = 0; i < impl->in.size(); i++) {
+          const Field &f = impl->in[i];
+
+          code << "    float in" << i << "[" << f.size << "];\n";
+          switch (f.eval_mode) {
+            case CEED_EVAL_WEIGHT:
+              code << "    in" << i << "[0] = B[" << f.B_offset << " + q];\n";
+              break;
+            case CEED_EVAL_NONE: {
+              const RstrData &r        = impl->rstrs[f.rstr];
+              const bool      gathered = r.type == CEED_RESTRICTION_ORIENTED || r.type == CEED_RESTRICTION_CURL_ORIENTED;
+              for (int c = 0; c < f.num_comp; c++) {
+                if (gathered)
+                  code << "    in" << i << "[" << c << "] = " << u_name[i] << "[" << c * f.P << " + q];\n";
+                else
+                  code << "    in" << i << "[" << c << "] = " << lvec_name(f) << "[" << LIndex(r, f.rstr, "q", c, transposed(f)) << "];\n";
+              }
+            } break;
+            default: {
+              const int P = f.P;
+              code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
+              code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
+              for (int c = 0; c < f.num_comp; c++) {
+                code << "      { float s = 0.0f; for (int p = 0; p < " << P << "; p++) s += Bq[p] * " << u_name[i] << "[" << c * P << " + p]; in" << i
+                     << "[d * " << f.num_comp << " + " << c << "] = s; }\n";
+              }
+              code << "    }\n";
+            }
+          }
+        }
+        for (size_t i = 0; i < impl->out.size(); i++) code << "    float out" << i << "[" << impl->out[i].size << "];\n";
+        code << "    const CeedScalar *ins[" << std::max<size_t>(impl->in.size(), 1) << "] = {";
+        for (size_t i = 0; i < impl->in.size(); i++) code << (i ? ", " : "") << "in" << i;
+        code << "};\n";
+        code << "    CeedScalar *outs[" << std::max<size_t>(impl->out.size(), 1) << "] = {";
+        for (size_t i = 0; i < impl->out.size(); i++) code << (i ? ", " : "") << "out" << i;
+        code << "};\n";
+        code << "    " << kernel_name << "(" << (impl->ctx_slot >= 0 ? "(void *)ctx" : "(void *)0") << ", 1, ins, outs);\n";
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field &f = impl->out[i];
+          if (f.eval_mode == CEED_EVAL_NONE) {
+            for (int c = 0; c < f.num_comp; c++) code << "    v" << i << "[" << c * f.P << " + q] += out" << i << "[" << c << "];\n";
+          } else {
+            const int P = f.P;
+            code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
+            code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
+            for (int c = 0; c < f.num_comp; c++) {
+              code << "      { const float o = out" << i << "[d * " << f.num_comp << " + " << c << "]; for (int p = 0; p < " << P << "; p++) v" << i
+                   << "[" << c * P << " + p] += Bq[p] * o; }\n";
+            }
+            code << "    }\n";
+          }
+        }
+        code << "  }\n";
+
+        // Transpose orientation and write element contributions (element-fastest)
+        for (size_t i = 0; i < impl->out.size(); i++) {
+          const Field    &f  = impl->out[i];
+          const RstrData &r  = impl->rstrs[f.rstr];
+          const int       P  = f.P;
+          const CeedInt   NE = impl->num_elem;
+
+          code << "  for (int c = 0; c < " << f.num_comp << "; c++) for (int n = 0; n < " << P << "; n++) {\n";
+          if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
+            code << "    float s = v" << i << "[c * " << P << " + n] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
+            code << "    if (n > 0) s += v" << i << "[c * " << P << " + n - 1] * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE
+                 << " + e];\n";
+            code << "    if (n < " << P - 1 << ") s += v" << i << "[c * " << P << " + n + 1] * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE
+                 << " + e];\n";
+          } else if (r.type == CEED_RESTRICTION_ORIENTED) {
+            code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * v" << i << "[c * " << P << " + n];\n";
+          } else {
+            code << "    float s = v" << i << "[c * " << P << " + n];\n";
+          }
+          code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
+          code << "  }\n";
+        }
+        code << "}\n";
       }
-    }
-  }
-  for (size_t i = 0; i < impl->out.size(); i++) code << "    float out" << i << "[" << impl->out[i].size << "];\n";
-  code << "    const CeedScalar *ins[" << std::max<size_t>(impl->in.size(), 1) << "] = {";
-  for (size_t i = 0; i < impl->in.size(); i++) code << (i ? ", " : "") << "in" << i;
-  code << "};\n";
-  code << "    CeedScalar *outs[" << std::max<size_t>(impl->out.size(), 1) << "] = {";
-  for (size_t i = 0; i < impl->out.size(); i++) code << (i ? ", " : "") << "out" << i;
-  code << "};\n";
-  code << "    " << kernel_name << "(" << (impl->ctx_slot >= 0 ? "(void *)ctx" : "(void *)0") << ", 1, ins, outs);\n";
-  for (size_t i = 0; i < impl->out.size(); i++) {
-    const Field &f = impl->out[i];
-    if (f.eval_mode == CEED_EVAL_NONE) {
-      for (int c = 0; c < f.num_comp; c++) code << "    v" << i << "[" << c * f.P << " + q] += out" << i << "[" << c << "];\n";
-    } else {
-      const int P = f.P;
-      code << "    for (int d = 0; d < " << f.q_comp << "; d++) {\n";
-      code << "      constant float *Bq = B + " << f.B_offset << " + q * " << P << " + d * " << P * Q << ";\n";
-      for (int c = 0; c < f.num_comp; c++) {
-        code << "      { const float o = out" << i << "[d * " << f.num_comp << " + " << c << "]; for (int p = 0; p < " << P << "; p++) v" << i << "["
-             << c * P << " + p] += Bq[p] * o; }\n";
+      if (!m->dump.empty()) {
+        std::ofstream(m->dump + "/ceed_metal_" + impl->name + "_" + std::to_string((uintptr_t)op) + ".metal") << code.str();
       }
-      code << "    }\n";
-    }
-  }
-  code << "  }\n";
 
-  // Transpose orientation and write element contributions (element-fastest)
-  for (size_t i = 0; i < impl->out.size(); i++) {
-    const Field    &f  = impl->out[i];
-    const RstrData &r  = impl->rstrs[f.rstr];
-    const int       P  = f.P;
-    const CeedInt   NE = impl->num_elem;
-
-    code << "  for (int c = 0; c < " << f.num_comp << "; c++) for (int n = 0; n < " << P << "; n++) {\n";
-    if (r.type == CEED_RESTRICTION_CURL_ORIENTED) {
-      code << "    float s = v" << i << "[c * " << P << " + n] * (float)r" << f.rstr << "_or[(3 * n + 1) * " << NE << " + e];\n";
-      code << "    if (n > 0) s += v" << i << "[c * " << P << " + n - 1] * (float)r" << f.rstr << "_or[(3 * (n - 1) + 2) * " << NE << " + e];\n";
-      code << "    if (n < " << P - 1 << ") s += v" << i << "[c * " << P << " + n + 1] * (float)r" << f.rstr << "_or[(3 * (n + 1) + 0) * " << NE
-           << " + e];\n";
-    } else if (r.type == CEED_RESTRICTION_ORIENTED) {
-      code << "    float s = (r" << f.rstr << "_or[n * " << NE << " + e] ? -1.0f : 1.0f) * v" << i << "[c * " << P << " + n];\n";
-    } else {
-      code << "    float s = v" << i << "[c * " << P << " + n];\n";
+      // Compile
+      {
+        NSError           *error = nil;
+        MTLCompileOptions *opts  = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *))
+          opts.mathMode = MTLMathModeSafe;
+        else
+          opts.fastMathEnabled = NO;
+        id<MTLLibrary> lib = [m->device newLibraryWithSource:@(code.str().c_str()) options:opts error:&error];
+        if (!lib) {
+          CeedCallBackend(CeedQFunctionDestroy(&qf));
+          return fallback(std::string("compile failed: ") + (error ? error.localizedDescription.UTF8String : "?"));
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"ceed_metal_op"];
+        impl->pso          = [m->device newComputePipelineStateWithFunction:fn error:&error];
+        if (!impl->pso) {
+          CeedCallBackend(CeedQFunctionDestroy(&qf));
+          return fallback("pipeline creation failed");
+        }
+      }
+      if (coop && impl->pso.maxTotalThreadsPerThreadgroup < (NSUInteger)(E * S)) {
+        if (E > 1) continue;
+        break;  // no cooperative variant
+      }
+      impl->v_pso[coop] = impl->pso;
+      impl->v_E[coop]   = E;
+      impl->coop_E      = E;
+      impl->coop_S      = S;
+      if (m->verbose) fprintf(stderr, "[ceed-metal] %s: %s kernel (E %d, S %d)\n", impl->name.c_str(), coop ? "cooperative" : "per-element", E, S);
+      break;
     }
-    code << "    e_out" << i << "[(c * " << P << " + n) * " << NE << " + e] = s;\n";
-    code << "  }\n";
-  }
-  code << "}\n";
-
-  }
-  if (!m->dump.empty()) {
-    std::ofstream(m->dump + "/ceed_metal_" + impl->name + "_" + std::to_string((uintptr_t)op) + ".metal") << code.str();
-  }
-
-  // Compile
-  {
-    NSError           *error = nil;
-    MTLCompileOptions *opts  = [MTLCompileOptions new];
-    if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeSafe;
-    else opts.fastMathEnabled = NO;
-    id<MTLLibrary> lib = [m->device newLibraryWithSource:@(code.str().c_str()) options:opts error:&error];
-    if (!lib) {
-      CeedCallBackend(CeedQFunctionDestroy(&qf));
-      return fallback(std::string("compile failed: ") + (error ? error.localizedDescription.UTF8String : "?"));
-    }
-    id<MTLFunction> fn = [lib newFunctionWithName:@"ceed_metal_op"];
-    impl->pso          = [m->device newComputePipelineStateWithFunction:fn error:&error];
-    if (!impl->pso) {
-      CeedCallBackend(CeedQFunctionDestroy(&qf));
-      return fallback("pipeline creation failed");
-    }
-  }
-  if (coop && impl->pso.maxTotalThreadsPerThreadgroup < (NSUInteger)(E * S)) {
-    if (E > 1) continue;
-    break;  // no cooperative variant
-  }
-  impl->v_pso[coop] = impl->pso;
-  impl->v_E[coop]   = E;
-  impl->coop_E      = E;
-  impl->coop_S      = S;
-  if (m->verbose) fprintf(stderr, "[ceed-metal] %s: %s kernel (E %d, S %d)\n", impl->name.c_str(), coop ? "cooperative" : "per-element", E, S);
-  break;
-  }
 
   // Element contribution buffers and transpose maps for the outputs
   for (auto &f : impl->out) {
-    const RstrData       &r  = impl->rstrs[f.rstr];
-    const CeedSize        NP = (CeedSize)f.num_comp * f.P, n_e = NP * impl->num_elem;
-    const CeedInt        *offsets = NULL;
-    std::vector<int32_t>  l_of_e(n_e);
+    const RstrData      &r  = impl->rstrs[f.rstr];
+    const CeedSize       NP = (CeedSize)f.num_comp * f.P, n_e = NP * impl->num_elem;
+    const CeedInt       *offsets = NULL;
+    std::vector<int32_t> l_of_e(n_e);
 
     if (r.type != CEED_RESTRICTION_STRIDED) offsets = (const int32_t *)r.offsets.contents;
     CeedSize max_l = 0;
@@ -1027,7 +1044,7 @@ int BuildKernel(CeedOperator op, MetalOp *impl) {
           CeedSize l = offsets ? (CeedSize)offsets[(CeedSize)n * impl->num_elem + e] + (CeedSize)c * r.comp_stride
                                : (CeedSize)n * r.strides[0] + (CeedSize)c * r.strides[1] + (CeedSize)e * r.strides[2];
           l_of_e[((CeedSize)c * f.P + n) * impl->num_elem + e] = (int32_t)l;
-          max_l                        = std::max(max_l, l + 1);
+          max_l                                                = std::max(max_l, l + 1);
         }
       }
     }
@@ -1115,9 +1132,12 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     // Pick the kernel variant: try each a few times, then keep the faster
     int variant = impl->chosen;
     if (variant < 0) {
-      if (!impl->v_pso[1]) variant = impl->chosen = 0;
-      else if (!impl->v_pso[0]) variant = impl->chosen = 1;
-      else if (impl->v_tries[0] < 3 || impl->v_tries[1] < 3) variant = impl->v_tries[0] <= impl->v_tries[1] ? 0 : 1;
+      if (!impl->v_pso[1])
+        variant = impl->chosen = 0;
+      else if (!impl->v_pso[0])
+        variant = impl->chosen = 1;
+      else if (impl->v_tries[0] < 3 || impl->v_tries[1] < 3)
+        variant = impl->v_tries[0] <= impl->v_tries[1] ? 0 : 1;
       else {
         variant = impl->chosen = impl->v_time[1] < impl->v_time[0] ? 1 : 0;
         if (m->verbose)
@@ -1336,10 +1356,10 @@ int CeedInit_Metal(const char *resource, Ceed ceed) {
     const char *cpu = getenv("CEED_METAL_CPU");
     if (!cpu || CeedInit(cpu, &ceed_cpu)) {
       // Uncompiled backends stay registered as weak stubs at CEED_MAX_BACKEND_PRIORITY, so check the priority before choosing LIBXSMM
-      size_t        n;
-      char *const  *resources;
-      CeedInt      *priorities;
-      bool          have_xsmm = false;
+      size_t       n;
+      char *const *resources;
+      CeedInt     *priorities;
+      bool         have_xsmm = false;
 
       CeedCallBackend(CeedRegistryGetList(&n, &resources, &priorities));
       for (size_t i = 0; i < n; i++) {
