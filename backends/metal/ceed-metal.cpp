@@ -109,7 +109,7 @@ struct MetalOp {
   int                         v_E[2] = {0, 0}, v_tries[2] = {0, 0}, chosen = -1;
   double                      v_time[2] = {0, 0};  // cooperative kernel: elements and slots (threads per element) per threadgroup
   long                        applies = 0, cpu_applies = 0;
-  double                      t_gpu = 0, t_host = 0, t_gpu_elem = 0;
+  double                      t_gpu = 0, t_host = 0, t_gpu_elem = 0, t_in = 0, t_sub = 0, t_out = 0;
   std::string                 name;
 };
 
@@ -1073,6 +1073,8 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
   CeedQFunction qf;
   bool          ok;
 
+  const double t_a = [NSDate timeIntervalSinceReferenceDate];
+
   CeedCallBackend(CeedOperatorGetCeed(op, &ceed));
   CeedCallBackend(CeedOperatorGetQFunction(op, &qf));
   CeedCallBackend(UploadContext(ceed, m, qf, impl, &ok));
@@ -1124,6 +1126,8 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     impl->l_out_len = rows;
   }
   memset(impl->l_out.contents, 0, rows * sizeof(float));
+  const double t_b = [NSDate timeIntervalSinceReferenceDate];
+  impl->t_in += t_b - t_a;
 
   @autoreleasepool {
     id<MTLCommandBuffer>         cb  = [m->queue commandBuffer];
@@ -1196,6 +1200,7 @@ int RunKernel(CeedOperator op, MetalOp *impl, CeedMetal *m, CeedVector in_vec, C
     [cb commit];
     [cb waitUntilCompleted];
     impl->t_gpu += cb.GPUEndTime - cb.GPUStartTime;
+    impl->t_sub += [NSDate timeIntervalSinceReferenceDate] - t_b;
     if (cb.status != MTLCommandBufferStatusCompleted) {
       CeedCallBackend(CeedDestroy(&ceed));
       return CeedMetalError(ceed, "Metal command buffer failed");
@@ -1268,9 +1273,11 @@ int CeedOperatorApplyAdd_Metal(CeedOperator op, CeedVector in_vec, CeedVector ou
 
   CeedScalar *o;
 
+  const double t_d = [NSDate timeIntervalSinceReferenceDate];
   CeedCallBackend(CeedVectorGetArray(out_vec, CEED_MEM_HOST, &o));
   for (CeedSize i = 0; i < out_len; i++) o[i] += g[i];
   CeedCallBackend(CeedVectorRestoreArray(out_vec, &o));
+  impl->t_out += [NSDate timeIntervalSinceReferenceDate] - t_d;
   impl->t_host += [NSDate timeIntervalSinceReferenceDate] - t0;
   CeedCallBackend(CeedDestroy(&ceed));
   return CEED_ERROR_SUCCESS;
@@ -1292,6 +1299,7 @@ int CeedOperatorDestroy_Metal(CeedOperator op) {
               "ms/apply wall)\n",
               impl->name.c_str(), impl->applies, impl->num_elem, impl->t_host, impl->t_gpu, 1e3 * impl->t_gpu / impl->applies,
               1e3 * impl->t_gpu_elem / impl->applies, 1e3 * impl->t_host / impl->applies);
+      fprintf(stderr, "[ceed-metal] host %s: in %.3f s, submit+wait %.3f s, out %.3f s\n", impl->name.c_str(), impl->t_in, impl->t_sub, impl->t_out);
     }
     CeedCallBackend(CeedDestroy(&ceed));
   }
